@@ -18,3 +18,17 @@ struct AppError: LocalizedError {
     init(_ message: String) { self.message = message }
     var errorDescription: String? { message }
 }
+
+extension Error {
+    /// Czytelny, polski opis błędu (odpowiednik `Throwable.pl` z Androida).
+    var pl: String {
+        if let e = self as? URLError {
+            switch e.code {
+            case .timedOut: return "Przekroczono limit czasu"
+            case .cannotFindHost, .dnsLookupFailed: return "Nie można znaleźć serwera"
+            default: break
+            }
+        }
+        return localizedDescription
+    }
+}

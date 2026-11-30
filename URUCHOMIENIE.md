@@ -192,7 +192,8 @@ Na zewnątrz poczekaj na komunikat **Pozycja telefonu gotowa**.
   nawet gdy telefon uzyska pozycję później. Stan pokazuje wiersz **GPS filmu**.
   Nie jest zapisywana trasa. Metadane MP4 zawierają współrzędne w formacie ISO 6709,
   dodawane przez [MediaMuxer.setLocation](https://developer.android.com/reference/android/media/MediaMuxer#setLocation(float,%20float)).
-- Funkcja nie dotyczy wersji iOS. Stare zdjęcia i filmy nie są uzupełniane.
+- Stare zdjęcia i filmy nie są uzupełniane. Na iPhonie funkcja działa tak samo (EXIF w zdjęciach,
+  metadane lokalizacji `udta/loci` w MP4); zgodę na lokalizację dajesz w oknie systemowym przy włączaniu opcji.
 
 Weryfikacja: zrób zdjęcie, wyeksportuj oryginalny JPEG i sprawdź szczegóły GPS
 w programie czytającym EXIF. Jeśli masz ExifTool:

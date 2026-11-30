@@ -15,3 +15,8 @@ func formatDuration(_ t: TimeInterval) -> String {
     return h > 0 ? String(format: "%d:%02d:%02d", h, m, sec)
                  : String(format: "%d:%02d", m, sec)
 }
+
+/// Plik roboczy obok docelowego (ukryty, więc nie trafia na listę ani do wysyłki).
+func partialURL(for url: URL) -> URL {
+    url.deletingLastPathComponent().appendingPathComponent("." + url.lastPathComponent)
+}

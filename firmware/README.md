@@ -60,6 +60,54 @@ Może być potrzebny zasilany hub OTG. Sam port USB w telefonie nie zawsze wysta
 Gdy stan Wi-Fi jest poprawny, ale `camera_ready` jest fałszywe, sprawdź taśmę OV2640,
 model płytki i zasilanie. Tryb BOOT nie uruchamia serwera ani konfiguracji Wi-Fi.
 
+## Konfiguracja z komputera (dla iPhone'a)
+
+iPhone nie obsługuje USB OTG dla płytki, więc Wi-Fi kamery ustawiasz raz z komputera
+(Windows, macOS, Linux). Wysyłasz do płytki ten sam komunikat `wifi_config`, który na
+Androidzie wysyła aplikacja. Płytka musi mieć wgrany firmware ESPCamDrive
+(sekcja „Pierwsze wgranie z komputera”).
+
+1. Podłącz micro-USB podstawki do komputera kablem danych.
+2. Otwórz **Monitor portu szeregowego** w Arduino IDE (Narzędzia → Port: wybierz port
+   płytki; ikona lupy w prawym górnym rogu). Ustaw na dole okna:
+   - prędkość **115200 baud**,
+   - zakończenie linii **Nowa linia** (New Line), nie „Both NL & CR”.
+3. Po otwarciu monitora płytka może się zrestartować. Poczekaj, aż pojawi się linia
+   `ESPCAM {...}` z typem `ready`.
+4. Wpisz w pole wysyłania **jedną linię**, podstawiając swoją sieć, i naciśnij Enter:
+
+   ```json
+   {"v":1,"id":"a1","op":"wifi_config","ssid":"MojaSiec","password":"mojehaslo123","open":false}
+   ```
+
+   - Sieć musi być **2,4 GHz**. Hasło ma 8–63 znaki (lub 64 znaki szesnastkowe).
+   - Sieć otwartą ustawiasz jako `"open":true,"password":""`.
+   - Znaki specjalne w nazwie lub haśle (`"` i `\`) poprzedź ukośnikiem `\`.
+   - Całe polecenie może mieć najwyżej 1023 bajty.
+5. Poczekaj około 30 s. Płytka odpowiada liniami `ESPCAM {...}`:
+   - `"config_state":"connecting"` — trwa łączenie,
+   - `"config_state":"connected"` — gotowe; w odpowiedzi jest `"ip"` (adres kamery) i `"device_id"`,
+   - `"config_state":"failed"` — pole `message` podaje przyczynę (zwykle błędne hasło
+     albo sieć 5 GHz). Poprzednia działająca sieć zostaje zachowana.
+6. Jeśli odpowiedź ci umknęła, wyślij `{"v":1,"id":"a2","op":"status"}`. Zwróci
+   aktualny adres IP. Każde kolejne polecenie musi mieć inne `id`.
+7. Zamknij monitor, odłącz USB od komputera i zasil kamerę z powerbanku lub zasilacza.
+   Po każdym włączeniu płytka sama łączy się z zapisaną siecią.
+
+Alternatywa w terminalu macOS/Linux, bez Arduino IDE (nazwę portu znajdziesz poleceniem
+`ls /dev/cu.*` na macOS lub `ls /dev/ttyUSB*` na Linuxie; wyjście: `Ctrl+A`, potem `K`, `Y`):
+
+```sh
+screen /dev/cu.usbserial-XXXX 115200
+```
+
+W `screen` wpisz polecenie i naciśnij Enter. Na Windowsie możesz użyć PuTTY
+(Connection type: Serial, port COMx, speed 115200).
+
+Potem w aplikacji na iPhonie otwórz Ustawienia i wybierz **Znajdź kamery w Wi-Fi**
+albo wpisz odczytany adres IP. Telefon i kamera muszą być w tej samej sieci Wi-Fi,
+bez izolacji klientów. Przy zmianie routera lub hasła powtórz konfigurację.
+
 ## Obraz i automatyczne wykrywanie
 
 - Obraz jest domyślnie obrócony o **180°** dla montażu płytki do góry nogami.

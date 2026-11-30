@@ -1,14 +1,18 @@
+import Combine
+import CoreLocation
 import Foundation
 import UIKit
 
 struct Item: Identifiable {
-    let id = UUID()
+    /// Nazwa pliku: stała między uruchomieniami, więc status wysyłki można przywrócić po restarcie.
+    var id: String { url.lastPathComponent }
     let url: URL
     let isVideo: Bool
     var uploaded = false
     var thumb: UIImage?
 }
 
+/// Cały stan aplikacji. Żyje tak długo jak proces, a pętle (cykl, nagrywanie) nie zależą od ekranu.
 @MainActor
 final class AppModel: ObservableObject {
     // Ogólne
@@ -18,6 +22,10 @@ final class AppModel: ObservableObject {
     @Published var busy = false
     @Published var recording = false
     @Published var elapsed = 0
+    @Published var fps = 0.0
+    @Published var connection = "Gotowa"
+    @Published var sending: Set<String> = []
+    @Published var uploadError: String?
     @Published var lastImage: UIImage?
 
     // Tryb cykliczny
@@ -29,83 +37,212 @@ final class AppModel: ObservableObject {
     @Published var failed = 0
     @Published var pending = 0
 
+    // Lokalizacja zdjęć i filmów
+    let photoLocation = PhotoLocation()
+    @Published var geotagPhotos = UserDefaults.standard.bool(forKey: "geotagPhotos")
+    @Published var photoLocationResult = ""
+    @Published var videoLocationResult = ""
+    @Published var locationNotice = ""
+
     let auth = GoogleAuth()
     private lazy var drive = DriveUploader(auth: auth)
+    private let library = UserDefaults.standard
     private var autoTask: Task<Void, Never>?
-    private let keeper = BackgroundKeeper()
     private var stopFlag: StopFlag?
     private var cameraErrors = 0
     private var uploadErrorShown = false
     private var runningText = ""
+    private var recordRetries = 0
+    private var recordedSegments = 0
+    private var sceneActive = true
+    private var pendingGeotag = false
+    private var bag = Set<AnyCancellable>()
+
+    init() {
+        photoLocation.objectWillChange
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &bag)
+        photoLocation.onAuthorizationChange = { [weak self] in
+            Task { @MainActor in self?.authorizationChanged() }
+        }
+        items = restoreItems()
+        refreshLocation()
+    }
 
     private func setStatus(_ text: String, error: Bool = false) {
         status = text
         statusIsError = error
     }
 
+    // MARK: Lokalizacja
+
+    func setSceneActive(_ active: Bool) {
+        sceneActive = active
+        refreshLocation()
+    }
+
+    private func refreshLocation() {
+        photoLocation.configure(geotag: geotagPhotos, keepAlive: autoRunning || recording, visible: sceneActive)
+    }
+
+    /// Przełącznik w ustawieniach. Zgoda na lokalizację jest pytana przy pierwszym włączeniu.
+    func setGeotag(_ enabled: Bool) {
+        guard !busy, !autoRunning else { return }
+        locationNotice = ""
+        if enabled && !photoLocation.hasPermission {
+            if photoLocation.isUndetermined {
+                pendingGeotag = true
+                photoLocation.requestPermission()
+            } else {
+                locationNotice = Self.deniedNotice
+            }
+            return
+        }
+        applyGeotag(enabled)
+    }
+
+    private static let deniedNotice =
+        "Brak zgody na lokalizację. Zdjęcia i filmy będą bez GPS; zgodę możesz zmienić w Ustawieniach iOS."
+
+    private func applyGeotag(_ enabled: Bool) {
+        geotagPhotos = enabled && photoLocation.hasPermission
+        library.set(geotagPhotos, forKey: "geotagPhotos")
+        refreshLocation()
+    }
+
+    private func authorizationChanged() {
+        guard pendingGeotag else { return }
+        pendingGeotag = false
+        if photoLocation.hasPermission { applyGeotag(true) } else { locationNotice = Self.deniedNotice }
+    }
+
     // MARK: Google
 
     func signIn() async {
         do { try await auth.signIn(); setStatus("Zalogowano do Google") }
-        catch { setStatus("Logowanie: \(error.localizedDescription)", error: true) }
+        catch { setStatus("Logowanie: \(error.pl)", error: true) }
     }
 
     // MARK: Zdjęcie / film (ręcznie)
 
     func photo(host: String, autoUpload: Bool, folder: String) async {
-        guard !busy else { return }
+        guard !busy, !autoRunning else { return }
         busy = true
         defer { busy = false }
         setStatus("Pobieram zdjęcie…")
         do {
+            let location = geotagPhotos ? photoLocation.snapshot() : nil
             let data = try await CameraClient(host: host).captureJPEG()
             let url = Self.newFileURL(prefix: "IMG", ext: "jpg")
-            try data.write(to: url)
+            photoLocationResult = try savePhoto(to: url, data: data, location: location)
             let image = UIImage(data: data)
             lastImage = image?.preparingThumbnail(of: CGSize(width: 800, height: 800))
             let item = Item(url: url, isVideo: false,
                             thumb: image?.preparingThumbnail(of: CGSize(width: 120, height: 120)))
             insert(item)
-            setStatus("Zdjęcie zapisane")
+            setStatus("Zdjęcie zapisane. \(photoLocationResult)")
             if autoUpload { await uploadItem(item.id, folder: folder) }
         } catch {
-            setStatus("Błąd: \(error.localizedDescription)", error: true)
+            setStatus("Błąd: \(error.pl)", error: true)
         }
     }
 
-    /// Nagrywa, dopóki nie wywołasz stopRecording().
-    func startRecording(host: String, autoUpload: Bool, folder: String) async {
-        guard !busy else { return }
+    /// Nagrywa, dopóki nie wywołasz stopRecording(). Film jest zapisywany we fragmentach
+    /// po ok. 60 s, a pętla żyje w modelu, więc zamknięcie ekranu jej nie przerywa.
+    func startRecording(host: String, autoUpload: Bool, folder: String) {
+        guard !busy, !autoRunning, !recording else { return }
+        // Pozycja jest pobierana raz, przed połączeniem, i zostaje dla wszystkich fragmentów.
+        let location = geotagPhotos ? photoLocation.snapshot() : nil
+        if let location {
+            videoLocationResult = "pozycja z początku nagrywania (±\(Int(location.horizontalAccuracy)) m)"
+        } else if geotagPhotos {
+            videoLocationResult = "brak świeżej pozycji przy starcie — film bez GPS"
+        } else {
+            videoLocationResult = "wyłączony"
+        }
         busy = true
         recording = true
         elapsed = 0
+        fps = 0
+        connection = "Łączenie…"
+        recordRetries = 0
+        recordedSegments = 0
         let flag = StopFlag()
         stopFlag = flag
+        Task { await runRecording(host: host, autoUpload: autoUpload, folder: folder, flag: flag, location: location) }
+    }
+
+    private func runRecording(host: String, autoUpload: Bool, folder: String,
+                              flag: StopFlag, location: CLLocation?) async {
         let started = Date()
-        let ticker = Task { [weak self] in
+        let ticker = Task {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
-                self?.elapsed = Int(Date().timeIntervalSince(started))
+                elapsed = Int(Date().timeIntervalSince(started))
             }
         }
-        setStatus("Nagrywam… (naciśnij Zakończ)")
-        defer { busy = false }
-        do {
-            let url = Self.newFileURL(prefix: "VID", ext: "mp4")
-            try await MJPEGRecorder.record(camera: CameraClient(host: host), stop: flag, to: url)
-            ticker.cancel()
-            recording = false
-            stopFlag = nil
-            let item = Item(url: url, isVideo: true)
-            insert(item)
-            setStatus("Film zapisany")
-            if autoUpload { await uploadItem(item.id, folder: folder) }
-        } catch {
-            ticker.cancel()
-            recording = false
-            stopFlag = nil
-            setStatus("Błąd: \(error.localizedDescription)", error: true)
+        refreshLocation()   // lokalizacja w tle utrzymuje aplikację przy życiu po zgaszeniu ekranu
+        if photoLocation.isDenied {
+            setStatus("Włącz lokalizację dla aplikacji w Ustawieniach, inaczej nagrywanie zatrzyma się po zgaszeniu ekranu",
+                      error: true)
+        } else {
+            setStatus("Łączę z kamerą…")
         }
+        do {
+            while !flag.isSet {
+                do {
+                    try await MJPEGRecorder.record(
+                        camera: CameraClient(host: host), stop: flag,
+                        recordingLocation: location,
+                        newFile: { Self.newFileURL(prefix: "VID", ext: "mp4") },
+                        onPreview: { [weak self] image, measuredFps in
+                            self?.handlePreview(image, measuredFps, flag: flag)
+                        },
+                        onSegment: { [weak self] file in
+                            self?.handleSegment(file, autoUpload: autoUpload, folder: folder)
+                        })
+                } catch is CameraDisconnected {
+                    if flag.isSet { break }
+                    recordRetries += 1
+                    fps = 0
+                    let wait = min(15, recordRetries * 2)
+                    connection = "Ponawianie połączenia (\(recordRetries))"
+                    setStatus("Brak obrazu. Ponowna próba za \(wait) s…", error: true)
+                    // Stop sprawdzamy często także podczas oczekiwania na kolejną próbę.
+                    for _ in 0..<(wait * 4) where !flag.isSet {
+                        try? await Task.sleep(nanoseconds: 250_000_000)
+                    }
+                }
+            }
+            setStatus(recordedSegments > 0 ? "Zapisano fragmenty filmu: \(recordedSegments)"
+                                           : "Zatrzymano — brak nagrania")
+        } catch {
+            setStatus("Nagrywanie zatrzymane: \(error.pl). Zapisane fragmenty pozostają na telefonie.", error: true)
+        }
+        ticker.cancel()
+        recording = false
+        stopFlag = nil
+        busy = false
+        fps = 0
+        connection = "Gotowa"
+        refreshLocation()
+    }
+
+    private func handlePreview(_ image: UIImage, _ measuredFps: Double, flag: StopFlag) {
+        lastImage = image
+        fps = measuredFps
+        if !flag.isSet && connection != "Połączono" {
+            connection = "Połączono"
+            setStatus("Nagrywam — zapis fragmentów co minutę")
+        }
+        recordRetries = 0
+    }
+
+    private func handleSegment(_ file: URL, autoUpload: Bool, folder: String) {
+        recordedSegments += 1
+        let item = Item(url: file, isVideo: true)
+        insert(item)
+        if autoUpload { Task { await uploadItem(item.id, folder: folder) } }
     }
 
     func stopRecording() {
@@ -114,24 +251,48 @@ final class AppModel: ObservableObject {
     }
 
     private func insert(_ item: Item) {
+        items.removeAll { $0.id == item.id }
         items.insert(item, at: 0)
-        if items.count > 50 { items.removeLast(items.count - 50) }
     }
 
     // MARK: Wysyłka (ręczna)
 
-    func uploadItem(_ id: UUID, folder: String) async {
-        guard let i = items.firstIndex(where: { $0.id == id }) else { return }
-        let item = items[i]
-        setStatus("Wysyłam \(item.url.lastPathComponent)…")
+    func sendItem(_ id: String, folder: String) {
+        Task { await uploadItem(id, folder: folder) }
+    }
+
+    func uploadItem(_ id: String, folder: String) async {
+        guard let item = items.first(where: { $0.id == id }) else { return }
+        if item.uploaded || sending.contains(id) { return }
+        sending.insert(id)
+        defer { sending.remove(id) }
+        // Docelowy folder zapisujemy przed próbą wysyłki, żeby dało się ją ponowić po restarcie.
+        library.set(folder, forKey: "pending:\(item.id)")
+        if !recording && !autoRunning { setStatus("Wysyłam \(item.id)…") }
         do {
             try await drive.upload(fileURL: item.url,
                                    mime: item.isVideo ? "video/mp4" : "image/jpeg",
                                    folderName: folder)
+            library.set(true, forKey: "sent:\(item.id)")
+            library.removeObject(forKey: "pending:\(item.id)")
+            uploadError = nil
             if let j = items.firstIndex(where: { $0.id == id }) { items[j].uploaded = true }
-            setStatus("Wysłano na Dysk: \(item.url.lastPathComponent)")
+            if !recording && !autoRunning { setStatus("Wysłano na Dysk: \(item.id)") }
         } catch {
-            setStatus("Błąd wysyłki: \(error.localizedDescription)", error: true)
+            uploadError = "Nie wysłano \(item.id): \(error.pl). Plik jest na telefonie."
+            if !recording && !autoRunning { setStatus("Błąd wysyłki: \(error.pl). Możesz ponowić wysyłkę.", error: true) }
+        }
+    }
+
+    /// Ponawia zapisane, niezakończone zlecenia do ich poprzednich folderów, także po restarcie aplikacji.
+    func retryUploads() {
+        guard auth.isSignedIn else {
+            setStatus("Zaloguj się do Google, aby ponowić wysyłkę", error: true)
+            return
+        }
+        for item in items where !item.uploaded {
+            guard let folder = library.string(forKey: "pending:\(item.id)") else { continue }
+            sendItem(item.id, folder: folder)
         }
     }
 
@@ -140,7 +301,7 @@ final class AppModel: ObservableObject {
     /// Zdjęcia robione ze stałą częstotliwością. Wysyłka działa równolegle w tle,
     /// więc wolne łącze nie opóźnia kolejnych zdjęć.
     func startAuto(host: String, interval: Double, folder: String, deleteAfter: Bool) {
-        guard autoTask == nil else { return }
+        guard autoTask == nil, !busy, !recording else { return }
         captured = 0; uploaded = 0; failed = 0; pending = 0
         cameraErrors = 0
         uploadErrorShown = false
@@ -149,8 +310,8 @@ final class AppModel: ObservableObject {
         autoRunning = true
         runningText = "Cykl działa: zdjęcie co \(formatInterval(interval))"
 
-        keeper.start()   // lokalizacja w tle utrzymuje aplikację przy życiu po zgaszeniu ekranu
-        if keeper.isDenied {
+        refreshLocation()   // lokalizacja w tle utrzymuje aplikację przy życiu po zgaszeniu ekranu
+        if photoLocation.isDenied {
             setStatus("Włącz lokalizację dla aplikacji w Ustawieniach, inaczej cykl zatrzyma się po zgaszeniu ekranu", error: true)
         } else {
             setStatus(runningText)
@@ -176,17 +337,20 @@ final class AppModel: ObservableObject {
         autoTask = nil
         autoRunning = false
         autoEnd = Date()
-        keeper.stop()
+        refreshLocation()
         setStatus("Zatrzymano")
     }
 
     private func autoShot(camera: CameraClient, folder: String, deleteAfter: Bool) async {
         do {
+            let location = geotagPhotos ? photoLocation.snapshot() : nil
             let data = try await camera.captureJPEG(timeout: 5)
-            if Task.isCancelled { return }
+            if Task.isCancelled || !autoRunning { return }
             let url = Self.newFileURL(prefix: "IMG", ext: "jpg")
-            try data.write(to: url)
+            photoLocationResult = try savePhoto(to: url, data: data, location: location)
             captured += 1
+            insert(Item(url: url, isVideo: false))
+            library.set(folder, forKey: "pending:\(url.lastPathComponent)")
             lastImage = UIImage(data: data)?.preparingThumbnail(of: CGSize(width: 800, height: 800))
             if cameraErrors > 0 {
                 cameraErrors = 0
@@ -197,18 +361,34 @@ final class AppModel: ObservableObject {
                 await self?.autoUpload(url: url, folder: folder, deleteAfter: deleteAfter)
             }
         } catch {
-            if Task.isCancelled { return }
+            if Task.isCancelled || !autoRunning { return }
             cameraErrors += 1
             failed += 1
-            setStatus("Kamera nie odpowiada (\(cameraErrors) z rzędu): \(error.localizedDescription)", error: true)
+            setStatus("Kamera nie odpowiada (\(cameraErrors) z rzędu): \(error.pl)", error: true)
         }
     }
 
     private func autoUpload(url: URL, folder: String, deleteAfter: Bool) async {
+        let id = url.lastPathComponent
+        if sending.contains(id) { pending -= 1; return }
+        sending.insert(id)
+        defer {
+            sending.remove(id)
+            pending -= 1
+        }
         do {
             try await drive.upload(fileURL: url, mime: "image/jpeg", folderName: folder)
             uploaded += 1
-            if deleteAfter { try? FileManager.default.removeItem(at: url) }
+            library.set(true, forKey: "sent:\(id)")
+            library.removeObject(forKey: "pending:\(id)")
+            if let j = items.firstIndex(where: { $0.id == id }) { items[j].uploaded = true }
+            if deleteAfter {
+                do {
+                    try FileManager.default.removeItem(at: url)
+                    items.removeAll { $0.id == id }
+                    library.removeObject(forKey: "sent:\(id)")
+                } catch {}
+            }
             if uploadErrorShown && cameraErrors == 0 {
                 uploadErrorShown = false
                 if autoRunning { setStatus(runningText) }
@@ -217,9 +397,8 @@ final class AppModel: ObservableObject {
             // Plik zostaje na telefonie (Pliki → ESP Cam Drive → ESPCam).
             failed += 1
             uploadErrorShown = true
-            setStatus("Błąd wysyłki: \(error.localizedDescription)", error: true)
+            setStatus("Błąd wysyłki: \(error.pl)", error: true)
         }
-        pending -= 1
     }
 
     // MARK: Pliki
@@ -231,10 +410,57 @@ final class AppModel: ObservableObject {
         return f
     }()
 
-    private static func newFileURL(prefix: String, ext: String) -> URL {
+    private static func mediaDirectory() -> URL {
         let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("ESPCam", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.appendingPathComponent("\(prefix)_\(stampFormatter.string(from: Date())).\(ext)")
+        return dir
+    }
+
+    private static func newFileURL(prefix: String, ext: String) -> URL {
+        let unique = UUID().uuidString.prefix(8).lowercased()
+        return mediaDirectory()
+            .appendingPathComponent("\(prefix)_\(stampFormatter.string(from: Date()))_\(unique).\(ext)")
+    }
+
+    /// Lista plików i status wysyłki są przywracane po restarcie. Pliki robocze są ukryte.
+    private func restoreItems() -> [Item] {
+        let keys: [URLResourceKey] = [.contentModificationDateKey, .fileSizeKey]
+        let urls = (try? FileManager.default.contentsOfDirectory(
+            at: Self.mediaDirectory(), includingPropertiesForKeys: keys, options: [.skipsHiddenFiles])) ?? []
+        return urls
+            .filter { ["jpg", "mp4"].contains($0.pathExtension) }
+            .compactMap { url -> (URL, Date)? in
+                let values = try? url.resourceValues(forKeys: Set(keys))
+                guard (values?.fileSize ?? 0) > 0 else { return nil }
+                return (url, values?.contentModificationDate ?? .distantPast)
+            }
+            .sorted { $0.1 > $1.1 }
+            .map { url, _ in
+                Item(url: url, isVideo: url.pathExtension == "mp4",
+                     uploaded: library.bool(forKey: "sent:\(url.lastPathComponent)"))
+            }
+    }
+
+    /// Zapis przez plik roboczy: błąd metadanych nie może zgubić zdjęcia ani opublikować uszkodzonego pliku.
+    private func savePhoto(to url: URL, data: Data, location: CLLocation?) throws -> String {
+        let partial = partialURL(for: url)
+        defer { try? FileManager.default.removeItem(at: partial) }
+        let result: String
+        if let location {
+            if let tagged = PhotoMetadata.writeLocation(data, location) {
+                try tagged.write(to: partial)
+                result = "GPS zapisany w EXIF (±\(Int(location.horizontalAccuracy)) m)"
+            } else {
+                try data.write(to: partial)
+                result = "Nie udało się zapisać GPS — zdjęcie bez lokalizacji"
+            }
+        } else {
+            try data.write(to: partial)
+            result = geotagPhotos ? "Brak świeżej pozycji — zdjęcie bez GPS" : "GPS wyłączony"
+        }
+        do { try FileManager.default.moveItem(at: partial, to: url) }
+        catch { throw AppError("Nie udało się zapisać zdjęcia") }
+        return result
     }
 }

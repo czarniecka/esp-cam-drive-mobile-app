@@ -1,6 +1,17 @@
 import Foundation
 import AVFoundation
+import CoreLocation
 import UIKit
+
+/// Połączenia do kamery idą przez WiFi, nawet gdy sieć WiFi kamery nie ma internetu.
+private func localSession(timeout: TimeInterval) -> URLSessionConfiguration {
+    let c = URLSessionConfiguration.ephemeral
+    c.allowsCellularAccess = false
+    c.timeoutIntervalForRequest = timeout
+    c.requestCachePolicy = .reloadIgnoringLocalCacheData
+    c.urlCache = nil
+    return c
+}
 
 /// Zakłada standardowy szkic Arduino "CameraWebServer":
 ///   zdjęcie:  http://IP/capture   (port 80)
@@ -21,10 +32,9 @@ struct CameraClient {
 
     func captureJPEG(timeout: TimeInterval = 10) async throws -> Data {
         guard let url = captureURL else { throw AppError("Nieprawidłowy adres kamery") }
-        var req = URLRequest(url: url)
-        req.timeoutInterval = timeout
-        req.cachePolicy = .reloadIgnoringLocalCacheData
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let session = URLSession(configuration: localSession(timeout: timeout))
+        defer { session.finishTasksAndInvalidate() }
+        let (data, resp) = try await session.data(from: url)
         guard (resp as? HTTPURLResponse)?.statusCode == 200,
               data.count > 1000, data[0] == 0xFF, data[1] == 0xD8
         else { throw AppError("Kamera nie zwróciła zdjęcia (sprawdź adres IP)") }
@@ -40,82 +50,245 @@ final class StopFlag: @unchecked Sendable {
     func set() { lock.withLock { value = true } }
 }
 
-/// Nagrywa strumień MJPEG z ESP32-CAM do pliku MP4.
-/// Kończy się, gdy ustawisz `stop` albo gdy minie `maxSeconds` (zabezpieczenie).
-enum MJPEGRecorder {
-    static func record(camera: CameraClient, maxSeconds: Double = 3600, stop: StopFlag, to url: URL) async throws {
-        guard let streamURL = camera.streamURL else { throw AppError("Nieprawidłowy adres kamery") }
-        var req = URLRequest(url: streamURL)
-        req.timeoutInterval = 15
-        let (bytes, resp) = try await URLSession.shared.bytes(for: req)
-        guard (resp as? HTTPURLResponse)?.statusCode == 200 else {
-            throw AppError("Nie można otworzyć strumienia (czy inne urządzenie go nie ogląda?)")
-        }
+/// Tylko awarie połączenia z kamerą są ponawiane; błędy kodera i zapisu zatrzymują nagrywanie.
+struct CameraDisconnected: LocalizedError {
+    let reason: String
+    init(_ reason: String) { self.reason = reason }
+    var errorDescription: String? { "Utracono połączenie z kamerą: \(reason)" }
+}
 
-        try? FileManager.default.removeItem(at: url)
-        var writer: AVAssetWriter?
-        var input: AVAssetWriterInput?
-        var adaptor: AVAssetWriterInputPixelBufferAdaptor?
-
-        let start = Date()
-        var lastT = -1.0
-        var frames = 0
-        var buf = [UInt8]()
-        buf.reserveCapacity(120_000)
-        var inFrame = false
-        var prev: UInt8 = 0
-
-        for try await b in bytes {
-            if inFrame {
-                buf.append(b)
-                if prev == 0xFF && b == 0xD9 {            // koniec klatki JPEG
-                    inFrame = false
-                    let t = Date().timeIntervalSince(start)
-                    if let cg = UIImage(data: Data(buf))?.cgImage {
-                        if writer == nil {
-                            let w = try AVAssetWriter(outputURL: url, fileType: .mp4)
-                            let inp = AVAssetWriterInput(mediaType: .video, outputSettings: [
-                                AVVideoCodecKey: AVVideoCodecType.h264,
-                                AVVideoWidthKey: cg.width,
-                                AVVideoHeightKey: cg.height,
-                            ])
-                            inp.expectsMediaDataInRealTime = true
-                            let ad = AVAssetWriterInputPixelBufferAdaptor(
-                                assetWriterInput: inp,
-                                sourcePixelBufferAttributes: [
-                                    kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
-                                    kCVPixelBufferWidthKey as String: cg.width,
-                                    kCVPixelBufferHeightKey as String: cg.height,
-                                ])
-                            w.add(inp)
-                            w.startWriting()
-                            w.startSession(atSourceTime: .zero)
-                            writer = w; input = inp; adaptor = ad
-                        }
-                        if let inp = input, let ad = adaptor, let pool = ad.pixelBufferPool,
-                           inp.isReadyForMoreMediaData, t > lastT,
-                           let pb = makeBuffer(cg, pool: pool) {
-                            ad.append(pb, withPresentationTime: CMTime(seconds: t, preferredTimescale: 600))
-                            lastT = t
-                            frames += 1
-                        }
-                    }
-                    buf.removeAll(keepingCapacity: true)
-                    if stop.isSet || t >= maxSeconds { break }
-                }
-            } else if prev == 0xFF && b == 0xD8 {          // początek klatki JPEG
-                inFrame = true
-                buf = [0xFF, 0xD8]
+/// Strumień surowych danych z kamery. Kończy się błędem `CameraDisconnected`.
+private enum CameraStream {
+    static func open(_ url: URL) -> AsyncThrowingStream<Data, Error> {
+        AsyncThrowingStream { continuation in
+            let delegate = Delegate(continuation)
+            // Brak danych przez 5 s przerywa połączenie.
+            let session = URLSession(configuration: localSession(timeout: 5), delegate: delegate, delegateQueue: nil)
+            let task = session.dataTask(with: url)
+            continuation.onTermination = { _ in
+                task.cancel()
+                session.invalidateAndCancel()
             }
-            prev = b
+            task.resume()
+        }
+    }
+
+    private final class Delegate: NSObject, URLSessionDataDelegate {
+        let continuation: AsyncThrowingStream<Data, Error>.Continuation
+        init(_ continuation: AsyncThrowingStream<Data, Error>.Continuation) { self.continuation = continuation }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+            if code == 200 {
+                completionHandler(.allow)
+            } else {
+                continuation.finish(throwing: CameraDisconnected("Kamera HTTP \(code)"))
+                completionHandler(.cancel)
+            }
         }
 
-        guard let w = writer, let inp = input, frames > 0 else {
-            throw AppError("Nie odebrano żadnych klatek ze strumienia")
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+            continuation.yield(data)
         }
-        inp.markAsFinished()
-        await w.finishWriting()
-        if w.status != .completed { throw AppError("Nie udało się zapisać filmu") }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            if let error, (error as? URLError)?.code != .cancelled {
+                continuation.finish(throwing: CameraDisconnected(error.pl))
+            } else {
+                continuation.finish(throwing: CameraDisconnected("Koniec strumienia"))
+            }
+        }
+    }
+}
+
+/// Jedno połączenie MJPEG zasila podgląd i niezależnie zamykane fragmenty MP4.
+enum MJPEGRecorder {
+    /// Wolne miejsce, poniżej którego nie zaczynamy nowego fragmentu.
+    static let minFreeBytes: Int64 = 100 * 1024 * 1024
+
+    static func record(
+        camera: CameraClient,
+        stop: StopFlag,
+        segmentSeconds: Double = 60,
+        recordingLocation: CLLocation? = nil,
+        newFile: @MainActor () -> URL,
+        onPreview: @MainActor (UIImage, Double) -> Void,
+        onSegment: @MainActor (URL) -> Void
+    ) async throws {
+        guard let streamURL = camera.streamURL else { throw AppError("Nieprawidłowy adres kamery") }
+
+        var segment: Mp4Segment?
+        var segmentStart = ContinuousClock.now
+        var lastPreview = ContinuousClock.now - .seconds(1)
+        var sampleStart = ContinuousClock.now
+        var sampleFrames = 0
+        var fps = 0.0
+        var parser = JpegFrames()
+
+        func finishSegment() async throws {
+            guard let current = segment else { return }
+            segment = nil
+            guard let file = try await current.finish() else { return }
+            await onSegment(file)
+        }
+
+        do {
+            var lastFrame = ContinuousClock.now
+            streaming: for try await chunk in CameraStream.open(streamURL) {
+                for jpeg in parser.accept(chunk) {
+                    if stop.isSet { break streaming }
+                    guard let image = UIImage(data: jpeg), let cg = image.cgImage else { continue }
+                    let now = ContinuousClock.now
+                    lastFrame = now
+
+                    if segment != nil && now - segmentStart >= .seconds(segmentSeconds) {
+                        try await finishSegment()
+                    }
+                    if segment == nil {
+                        let file = await newFile()
+                        // Zostawiamy miejsce na finalizację i inne aplikacje; nie zapełniamy dysku do końca.
+                        if freeSpace(at: file.deletingLastPathComponent()) < minFreeBytes {
+                            throw AppError("Za mało miejsca na nagranie (wymagane 100 MB)")
+                        }
+                        segment = try Mp4Segment(target: file, width: cg.width, height: cg.height,
+                                                 location: recordingLocation)
+                        segmentStart = now
+                    }
+                    try segment?.addFrame(cg, at: now - segmentStart)
+
+                    sampleFrames += 1
+                    if now - sampleStart >= .seconds(1) {
+                        fps = Double(sampleFrames) / seconds(now - sampleStart)
+                        sampleStart = now
+                        sampleFrames = 0
+                    }
+                    // Podgląd do 25 FPS; koder dostaje każdą zdekodowaną klatkę.
+                    if now - lastPreview >= .milliseconds(40) {
+                        let preview = image.preparingThumbnail(of: CGSize(width: 800, height: 800)) ?? image
+                        await onPreview(preview, fps)
+                        lastPreview = now
+                    }
+                }
+                if stop.isSet { break }
+                if ContinuousClock.now - lastFrame > .seconds(10) {
+                    throw CameraDisconnected("Brak poprawnych klatek przez 10 s")
+                }
+            }
+            try await finishSegment()
+        } catch let error as CameraDisconnected {
+            // Odebrane już klatki finalizujemy przed ponowieniem połączenia.
+            try await finishSegment()
+            if !stop.isSet { throw error }
+        } catch {
+            segment?.abort()
+            throw error
+        }
+    }
+
+    private static func seconds(_ d: Duration) -> Double {
+        Double(d.components.seconds) + Double(d.components.attoseconds) / 1e18
+    }
+
+    private static func freeSpace(at directory: URL) -> Int64 {
+        let values = try? directory.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+        return values?.volumeAvailableCapacityForImportantUsage ?? .max
+    }
+}
+
+/// Jeden fragment filmu: koder H.264 zapisujący do ukrytego pliku roboczego,
+/// który po zakończeniu zmienia nazwę na docelową. Klatki dostają znaczniki czasu rzeczywistego.
+final class Mp4Segment {
+    private let target: URL
+    private let partial: URL
+    private let writer: AVAssetWriter
+    private let input: AVAssetWriterInput
+    private let adaptor: AVAssetWriterInputPixelBufferAdaptor
+    private let width: Int
+    private let height: Int
+    private var lastTime = -1.0
+    private var written = 0
+
+    init(target: URL, width srcW: Int, height srcH: Int, location: CLLocation?) throws {
+        self.target = target
+        partial = partialURL(for: target)
+        width = srcW & ~1
+        height = srcH & ~1
+        try? FileManager.default.removeItem(at: partial)
+        writer = try AVAssetWriter(outputURL: partial, fileType: .mp4)
+        input = AVAssetWriterInput(mediaType: .video, outputSettings: [
+            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoWidthKey: width,
+            AVVideoHeightKey: height,
+            AVVideoCompressionPropertiesKey: [
+                AVVideoAverageBitRateKey: min(max(width * height * 4, 1_000_000), 8_000_000),
+                AVVideoExpectedSourceFrameRateKey: 20,
+                AVVideoMaxKeyFrameIntervalDurationKey: 1,
+            ],
+        ])
+        input.expectsMediaDataInRealTime = true
+        adaptor = AVAssetWriterInputPixelBufferAdaptor(
+            assetWriterInput: input,
+            sourcePixelBufferAttributes: [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                kCVPixelBufferWidthKey as String: width,
+                kCVPixelBufferHeightKey as String: height,
+            ])
+        // Pozycja z chwili naciśnięcia „Nagrywaj”; każdy fragment sesji dostaje tę samą.
+        if let location {
+            let item = AVMutableMetadataItem()
+            item.identifier = .quickTimeUserDataLocationISO6709
+            item.value = PhotoMetadata.iso6709(location) as NSString
+            writer.metadata = [item]
+        }
+        guard writer.canAdd(input) else { throw AppError("Nie udało się zapisać filmu") }
+        writer.add(input)
+        guard writer.startWriting() else {
+            throw AppError("Nie udało się zapisać filmu: \(writer.error?.localizedDescription ?? "koder")")
+        }
+        writer.startSession(atSourceTime: .zero)
+    }
+
+    /// Klatki, których koder nie nadąża przyjąć, są pomijane. Błąd kodera zatrzymuje nagrywanie.
+    func addFrame(_ image: CGImage, at elapsed: Duration) throws {
+        if writer.status == .failed {
+            throw AppError("Nie udało się zapisać filmu: \(writer.error?.localizedDescription ?? "koder")")
+        }
+        let t = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
+        guard t > lastTime, input.isReadyForMoreMediaData,
+              let pool = adaptor.pixelBufferPool,
+              let buffer = Self.makeBuffer(image, pool: pool) else { return }
+        if adaptor.append(buffer, withPresentationTime: CMTime(seconds: t, preferredTimescale: 1000)) {
+            lastTime = t
+            written += 1
+        }
+    }
+
+    /// Zamyka plik i zwraca jego docelowy adres; nil, gdy nic nie zapisano.
+    func finish() async throws -> URL? {
+        guard written > 0 else {
+            abort()
+            return nil
+        }
+        input.markAsFinished()
+        await writer.finishWriting()
+        guard writer.status == .completed else {
+            abort()
+            throw AppError("Nie udało się zapisać filmu")
+        }
+        do {
+            try? FileManager.default.removeItem(at: target)
+            try FileManager.default.moveItem(at: partial, to: target)
+        } catch {
+            abort()
+            throw AppError("Nie udało się zakończyć zapisu filmu")
+        }
+        return target
+    }
+
+    func abort() {
+        if writer.status == .writing { writer.cancelWriting() }
+        try? FileManager.default.removeItem(at: partial)
     }
 
     private static func makeBuffer(_ cg: CGImage, pool: CVPixelBufferPool) -> CVPixelBuffer? {

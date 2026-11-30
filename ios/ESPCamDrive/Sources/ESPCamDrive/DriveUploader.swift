@@ -5,10 +5,22 @@ import Foundation
 actor DriveUploader {
     private let auth: GoogleAuth
     private var folderTasks: [String: Task<String, Error>] = [:]
+    private let slots = AsyncSemaphore(limit: 2)   // jednocześnie wysyłane są najwyżej dwa pliki
 
     init(auth: GoogleAuth) { self.auth = auth }
 
     func upload(fileURL: URL, mime: String, folderName: String) async throws {
+        await slots.acquire()
+        do {
+            try await send(fileURL: fileURL, mime: mime, folderName: folderName)
+        } catch {
+            await slots.release()
+            throw error
+        }
+        await slots.release()
+    }
+
+    private func send(fileURL: URL, mime: String, folderName: String) async throws {
         let folderID = try await folder(named: folderName)
         let token = try await auth.validAccessToken()
 
@@ -94,5 +106,25 @@ actor DriveUploader {
             let body = String(data: data, encoding: .utf8) ?? ""
             throw AppError("Dysk Google (\(code)): \(body.prefix(200))")
         }
+    }
+}
+
+/// Ogranicza liczbę równocześnie wykonywanych wysyłek.
+actor AsyncSemaphore {
+    private var available: Int
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    init(limit: Int) { available = limit }
+
+    func acquire() async {
+        if available > 0 {
+            available -= 1
+        } else {
+            await withCheckedContinuation { waiters.append($0) }
+        }
+    }
+
+    func release() {
+        if waiters.isEmpty { available += 1 } else { waiters.removeFirst().resume() }
     }
 }

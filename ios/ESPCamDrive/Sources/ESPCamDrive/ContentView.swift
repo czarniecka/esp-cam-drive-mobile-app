@@ -1,3 +1,4 @@
+import QuickLook
 import SwiftUI
 
 /// Odświeża widok, gdy zmieni się stan logowania do Google.
@@ -10,11 +11,15 @@ private struct WithAuth<Content: View>: View {
 struct ContentView: View {
     @StateObject private var model = AppModel()
     @AppStorage("host") private var host = ""
+    @AppStorage("cameraId") private var cameraId = ""
     @AppStorage("folder") private var folder = "ESP32-CAM"
     @AppStorage("autoMode") private var autoMode = false
     @AppStorage("intervalSec") private var interval = 1.0
+    @AppStorage("uploadVideo") private var uploadVideo = false
     @AppStorage("deleteAfter") private var deleteAfter = true
+    @Environment(\.scenePhase) private var scenePhase
     @State private var showSettings = false
+    @State private var preview: PreviewTarget?
 
     private var hostEmpty: Bool { host.trimmingCharacters(in: .whitespaces).isEmpty }
 
@@ -26,7 +31,7 @@ struct ContentView: View {
                     previewSection
                     controlsSection(signedIn: signedIn)
                     if autoMode && (model.autoRunning || model.autoStart != nil) { statsSection }
-                    if !model.items.isEmpty { filesSection }
+                    if !model.items.isEmpty { filesSection(signedIn: signedIn) }
                 }
             }
             .navigationTitle("ESP Cam Drive")
@@ -38,7 +43,27 @@ struct ContentView: View {
             .sheet(isPresented: $showSettings) {
                 SettingsView(model: model, auth: model.auth)
             }
+            .sheet(item: $preview) { target in
+                QuickLookView(url: target.url).ignoresSafeArea()
+            }
             .onAppear { if hostEmpty { showSettings = true } }
+            .onChange(of: scenePhase) { model.setSceneActive($0 == .active) }
+            .task { await findSavedCamera() }
+        }
+    }
+
+    /// Po zmianie adresu IP kamera jest odnajdywana po stałym identyfikatorze (mDNS).
+    private func findSavedCamera() async {
+        let initialId = cameraId
+        let initialHost = host
+        guard !initialId.isEmpty || initialHost.trimmingCharacters(in: .whitespaces).isEmpty else { return }
+        guard let cameras = try? await CameraDiscovery().find() else { return }
+        let camera = initialId.isEmpty
+            ? (cameras.count == 1 ? cameras.first : nil)
+            : cameras.first { $0.deviceId == initialId }
+        if let camera, !model.busy, !model.autoRunning, cameraId == initialId, host == initialHost {
+            host = camera.host
+            cameraId = camera.deviceId
         }
     }
 
@@ -99,6 +124,30 @@ struct ContentView: View {
                 Circle().fill(statusColor).frame(width: 10, height: 10).padding(.top, 4)
                 Text(model.status).font(.footnote)
             }
+            if model.recording {
+                Text("\(model.connection) • \(String(format: "%.1f", model.fps)) FPS").font(.caption)
+            }
+            if model.geotagPhotos {
+                Text(model.photoLocation.status).font(.caption)
+            }
+            if !model.photoLocationResult.isEmpty {
+                Text("Ostatnie zdjęcie: \(model.photoLocationResult)").font(.caption)
+            }
+            if !model.videoLocationResult.isEmpty {
+                Text("GPS filmu: \(model.videoLocationResult)").font(.caption)
+            }
+            if !model.sending.isEmpty {
+                Text("Pliki w wysyłce: \(model.sending.count)").font(.caption)
+            }
+            if let error = model.uploadError {
+                Text(error).font(.caption).foregroundStyle(.orange)
+            }
+        }
+        .task(id: model.geotagPhotos) {
+            while model.geotagPhotos && !Task.isCancelled {
+                model.photoLocation.tick()
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+            }
         }
     }
 
@@ -114,6 +163,11 @@ struct ContentView: View {
             Text(autoMode
                  ? "Zdjęcia robią się same w wybranym odstępie i od razu trafiają na Dysk."
                  : "Zdjęcie lub film pojawia się na liście, na Dysk wysyłasz je przyciskiem przy pliku.")
+                .font(.footnote).foregroundStyle(.secondary)
+
+            Toggle("Wysyłaj fragmenty filmu na Dysk", isOn: $uploadVideo)
+                .disabled(model.autoRunning || model.recording || !signedIn)
+            Text("Film zapisuje się co minutę. Podgląd działa również podczas nagrywania.")
                 .font(.footnote).foregroundStyle(.secondary)
 
             if autoMode {
@@ -135,7 +189,7 @@ struct ContentView: View {
                     .listRowBackground(Color.clear)
             }
 
-            manualButtons
+            manualButtons(signedIn: signedIn)
                 .listRowBackground(Color.clear)
         }
     }
@@ -159,7 +213,7 @@ struct ContentView: View {
         }
     }
 
-    private var manualButtons: some View {
+    private func manualButtons(signedIn: Bool) -> some View {
         HStack(spacing: 12) {
             Button {
                 Task { await model.photo(host: host, autoUpload: autoMode, folder: folder) }
@@ -174,7 +228,7 @@ struct ContentView: View {
                 }
             } else {
                 Button {
-                    Task { await model.startRecording(host: host, autoUpload: autoMode, folder: folder) }
+                    model.startRecording(host: host, autoUpload: uploadVideo && signedIn, folder: folder)
                 } label: {
                     Label("Nagrywaj", systemImage: "record.circle").frame(maxWidth: .infinity)
                 }
@@ -205,12 +259,20 @@ struct ContentView: View {
         }
     }
 
-    private var filesSection: some View {
-        Section("Ostatnie pliki") {
+    private func filesSection(signedIn: Bool) -> some View {
+        Section {
             ForEach(model.items) { item in
-                ItemRow(item: item) {
-                    Task { await model.uploadItem(item.id, folder: folder) }
-                }
+                ItemRow(item: item, sending: model.sending.contains(item.id),
+                        onOpen: { preview = PreviewTarget(url: item.url) },
+                        onUpload: { model.sendItem(item.id, folder: folder) })
+            }
+        } header: {
+            HStack {
+                Text("Pliki (\(model.items.count))")
+                Spacer()
+                Button("Ponów wysyłki") { model.retryUploads() }
+                    .textCase(nil)
+                    .disabled(!signedIn)
             }
         }
     }
@@ -222,21 +284,58 @@ private struct SettingsView: View {
     @ObservedObject var model: AppModel
     @ObservedObject var auth: GoogleAuth
     @AppStorage("host") private var host = ""
+    @AppStorage("cameraId") private var cameraId = ""
     @AppStorage("folder") private var folder = "ESP32-CAM"
     @Environment(\.dismiss) private var dismiss
+    @State private var searching = false
+    @State private var cameras: [CameraConnection] = []
+    @State private var discoveryStatus = ""
+
+    private var setupEnabled: Bool { !model.busy && !model.autoRunning }
 
     var body: some View {
         NavigationStack {
             Form {
                 Section {
-                    TextField("Adres IP, np. 192.168.1.50", text: $host)
+                    Button(searching ? "Wyszukiwanie…" : "Znajdź kamery w Wi-Fi") { Task { await search() } }
+                        .disabled(!setupEnabled || searching)
+                    ForEach(cameras, id: \.deviceId) { camera in
+                        Button("\(camera.deviceId) · \(camera.host)") {
+                            host = camera.host
+                            cameraId = camera.deviceId
+                            discoveryStatus = "Adres kamery zapisany"
+                        }
+                        .disabled(!setupEnabled)
+                    }
+                    if !discoveryStatus.isEmpty {
+                        Text(discoveryStatus).font(.footnote)
+                    }
+                    TextField("Adres IP, np. 192.168.1.50", text: Binding(
+                        get: { host },
+                        set: { host = $0; cameraId = "" }))
                         .keyboardType(.numbersAndPunctuation)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
+                        .disabled(!setupEnabled)
                 } header: {
                     Text("Kamera ESP32-CAM")
                 } footer: {
-                    Text("Telefon musi być w tej samej sieci WiFi co kamera. Kamera musi działać ze szkicem Arduino CameraWebServer.")
+                    Text("Telefon i kamera muszą mieć łączność w tej samej sieci WiFi. Wyszukiwanie wymaga firmware ESPCamDrive; ręczne IP działa także z CameraWebServer. Wi-Fi kamery ustaw raz z komputera lub z Androida (po USB); instrukcja: firmware/README.md.")
+                }
+
+                Section {
+                    Toggle("Zapisuj GPS telefonu w zdjęciach i filmach", isOn: Binding(
+                        get: { model.geotagPhotos },
+                        set: { model.setGeotag($0) }))
+                        .disabled(!setupEnabled)
+                    if model.geotagPhotos { Text(model.photoLocation.status).font(.footnote) }
+                    if !model.locationNotice.isEmpty {
+                        Text(model.locationNotice).font(.footnote).foregroundStyle(.orange)
+                    }
+                } header: {
+                    Text("Lokalizacja zdjęć i filmów")
+                } footer: {
+                    Text("Wybierz dokładną lokalizację. Telefon powinien być blisko kamery. Zdjęcia zapisują GPS w EXIF, a wszystkie fragmenty filmu — tę samą pozycję z chwili naciśnięcia Nagrywaj. Pozycja starsza niż 30 s jest pomijana; brak GPS nie blokuje zapisu. Współrzędne zostają również w pliku wysłanym na Dysk lub udostępnionym.")
                 }
 
                 Section {
@@ -265,6 +364,22 @@ private struct SettingsView: View {
                 }
             }
         }
+    }
+}
+
+extension SettingsView {
+    fileprivate func search() async {
+        searching = true
+        discoveryStatus = "Szukam kamer w Wi-Fi…"
+        do {
+            cameras = try await CameraDiscovery().find()
+            discoveryStatus = cameras.isEmpty
+                ? "Nie znaleziono kamer. Sprawdź sieć Wi-Fi albo wpisz adres ręcznie."
+                : "Wybierz kamerę"
+        } catch {
+            discoveryStatus = error.pl
+        }
+        searching = false
     }
 }
 
@@ -301,30 +416,75 @@ private struct GoogleRow: View {
     }
 }
 
+private struct PreviewTarget: Identifiable {
+    let url: URL
+    var id: URL { url }
+}
+
+/// Podgląd pliku w systemowym przeglądarce (zdjęcie lub odtwarzacz filmu).
+private struct QuickLookView: UIViewControllerRepresentable {
+    let url: URL
+
+    func makeCoordinator() -> Coordinator { Coordinator(url: url) }
+
+    func makeUIViewController(context: Context) -> QLPreviewController {
+        let controller = QLPreviewController()
+        controller.dataSource = context.coordinator
+        return controller
+    }
+
+    func updateUIViewController(_ controller: QLPreviewController, context: Context) {}
+
+    final class Coordinator: NSObject, QLPreviewControllerDataSource {
+        let url: URL
+        init(url: URL) { self.url = url }
+        func numberOfPreviewItems(in controller: QLPreviewController) -> Int { 1 }
+        func previewController(_ controller: QLPreviewController, previewItemAt index: Int) -> QLPreviewItem {
+            url as NSURL
+        }
+    }
+}
+
 private struct ItemRow: View {
     let item: Item
+    let sending: Bool
+    let onOpen: () -> Void
     let onUpload: () -> Void
 
     var body: some View {
         HStack(spacing: 12) {
-            Group {
-                if let t = item.thumb {
-                    Image(uiImage: t).resizable().scaledToFill()
-                } else {
-                    Image(systemName: item.isVideo ? "video.fill" : "photo").foregroundStyle(.secondary)
-                }
-            }
-            .frame(width: 56, height: 56)
-            .background(Color.secondary.opacity(0.15))
-            .clipShape(RoundedRectangle(cornerRadius: 8))
+            Button(action: onOpen) {
+                HStack(spacing: 12) {
+                    Group {
+                        if let t = item.thumb {
+                            Image(uiImage: t).resizable().scaledToFill()
+                        } else {
+                            Image(systemName: item.isVideo ? "video.fill" : "photo").foregroundStyle(.secondary)
+                        }
+                    }
+                    .frame(width: 56, height: 56)
+                    .background(Color.secondary.opacity(0.15))
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
 
-            Text(item.url.lastPathComponent).font(.footnote)
-            Spacer()
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(item.url.lastPathComponent).font(.footnote)
+                        Text(sending ? "Wysyłanie…" : "Otwórz")
+                            .font(.caption2).foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            ShareLink(item: item.url) { Image(systemName: "square.and.arrow.up") }
+                .buttonStyle(.borderless)
             if item.uploaded {
                 Image(systemName: "checkmark.icloud.fill").foregroundStyle(.green)
             } else {
                 Button(action: onUpload) { Image(systemName: "icloud.and.arrow.up") }
                     .buttonStyle(.borderless)
+                    .disabled(sending)
             }
         }
     }

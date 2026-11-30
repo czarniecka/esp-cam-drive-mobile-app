@@ -604,6 +604,25 @@ Po większej aktualizacji systemu albo Xcode warto zaktualizować xtool blokiem 
 | iPhone pokazuje niezaufanego dewelopera | Profil nie jest zaufany | Krok 10 z części 1 |
 | Aplikacja przestała się otwierać po tygodniu | Wygasła ważność podpisu (konto darmowe) | Bloki A i C |
 
+## Po instalacji: kamera i pierwsze uruchomienie
+
+Ta część dotyczy samej aplikacji i kamery, bez względu na to, czy budowałeś ją na Windowsie, czy na Linuxie.
+
+1. **Skonfiguruj Wi-Fi kamery z komputera.** iPhone nie obsługuje konfiguracji po USB, ale robisz to tylko raz. Kroki są w [firmware/README.md](../firmware/README.md), w sekcji „Konfiguracja z komputera (dla iPhone'a)”. Płytka musi mieć wgrany firmware ESPCamDrive. Po konfiguracji zasilasz ją z powerbanku lub zasilacza.
+2. **Połącz iPhone'a z tą samą siecią Wi-Fi co kamera** (2,4 GHz lub 5 GHz tego samego routera, bez izolacji klientów).
+3. **Otwórz aplikację.** Przy pierwszym uruchomieniu iOS zapyta o dostęp do sieci lokalnej: zezwól, bo bez tego aplikacja nie widzi kamery.
+4. **Ustawienia (ikona koła zębatego) → Znajdź kamery w Wi-Fi**, wybierz kamerę z listy. Jeśli lista jest pusta, wpisz adres IP odczytany przy konfiguracji.
+5. **Opcjonalnie: Dysk Google** (Zaloguj się do Google) i **GPS** (przełącznik „Zapisuj GPS telefonu w zdjęciach i filmach”; zezwól na lokalizację, wybierz dokładną).
+6. **Sprawdź:** naciśnij „Zdjęcie”, potem „Nagrywaj” i „Zakończ”. Pliki pojawią się na liście, a także w aplikacji Pliki → ESP Cam Drive → ESPCam.
+
+Jeśli kamery nie widać:
+- Sprawdź w Ustawienia → Prywatność i ochrona → Sieć lokalna, czy ESP Cam Drive ma włączony dostęp.
+- Niektóre routery blokują multicast (mDNS). Wtedy wpisz IP ręcznie.
+- Zamknij podgląd kamery w przeglądarce: strumień obsługuje jednego klienta naraz.
+- Po zmianie routera lub hasła Wi-Fi powtórz konfigurację z punktu 1.
+
+Nagrywanie i cykl działają po zgaszeniu ekranu dzięki lokalizacji w tle: zezwól aplikacji na lokalizację i nie zamykaj jej z przełącznika aplikacji. Zatrzymujesz je przyciskiem w aplikacji.
+
 ## Najczęstsze pytania
 
 **Czy Apple ID to e-mail i skąd wziąć zapasowe?** Tak, Apple ID to adres e-mail. Zapasowe trzeba założyć na `account.apple.com`, z nowym adresem e-mail. Jest to zalecane, ale nie obowiązkowe.

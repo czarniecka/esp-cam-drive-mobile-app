@@ -5,13 +5,13 @@ z ESP32-CAM, zapisuje zdjęcia i filmy na telefonie i wysyła pliki na Dysk Goog
 
 **Zacznij tutaj:** [wgranie firmware, instalacja Androida, hotspot telefonu i GPS zdjęć](URUCHOMIENIE.md).
 
-Android ma opcjonalny zapis lokalizacji telefonu w EXIF nowych zdjęć JPEG
+Android i iPhone mają opcjonalny zapis lokalizacji telefonu w EXIF nowych zdjęć JPEG
 (ręcznych i cyklicznych) oraz pozycji początkowej w filmach MP4:
 **Ustawienia → Lokalizacja zdjęć i filmów**. Potrzebna jest zgoda
 na lokalizację; odczyty starsze niż 30 s są pomijane. Metadane trafiają do pliku
 przed wysłaniem na Dysk. Wszystkie fragmenty jednej sesji nagrywania, również po
 ponownym połączeniu z kamerą, dostają tę samą pozycję z chwili naciśnięcia „Nagrywaj”.
-Brak świeżej pozycji przy starcie oznacza film bez GPS. Funkcja nie dotyczy aplikacji iOS.
+Brak świeżej pozycji przy starcie oznacza film bez GPS.
 
 ## Kamera
 
@@ -100,5 +100,24 @@ Zatrzymanie przy braku danych może potrwać około 5 s plus czas finalizacji MP
 
 ## iPhone
 
-Instalacja: [ios/setup.md](ios/setup.md). Usprawnienia nagrywania opisane w sekcji
-Android dotyczą wersji Android; wersja iOS zachowuje dotychczasowe działanie.
+Instalacja i pierwsze uruchomienie: [ios/setup.md](ios/setup.md). Projekt: `ios/ESPCamDrive` (SwiftUI, iOS 16+).
+Aplikacja działa tak samo jak wersja Android: te same ekrany, tryby i teksty.
+Opis nagrywania, wysyłki i lokalizacji z sekcji Android dotyczy również iPhone'a, z różnicami:
+
+- **Konfiguracja Wi-Fi kamery po USB jest tylko na Androidzie.** iPhone nie obsługuje USB OTG
+  dla płytki ESP32. Skonfiguruj sieć kamery raz z komputera (kroki w
+  [firmware/README.md](firmware/README.md#konfiguracja-z-komputera-dla-iphonea)) albo z Androida,
+  a potem wpisz IP ręcznie lub użyj wyszukiwania. Wyszukiwanie
+  kamer w Wi-Fi („Znajdź kamery w Wi-Fi” i automatyczne odnalezienie po zmianie IP) działa tak samo;
+  przy pierwszym uruchomieniu iOS zapyta o dostęp do sieci lokalnej.
+- Film jest kodowany do MP4/H.264 przez AVFoundation i dzielony na fragmenty po około 60 sekund.
+  Pozycja w MP4 jest zapisywana jako metadane lokalizacji (`udta/loci`), a w zdjęciach jako EXIF GPS.
+- Nagrywanie i cykl działają po zgaszeniu ekranu dzięki lokalizacji w tle (zamiast usługi
+  pierwszoplanowej): zezwól na lokalizację dla aplikacji i nie zamykaj jej z przełącznika aplikacji.
+  Zatrzymanie jest przyciskiem w aplikacji, nie z powiadomienia.
+- Wysyłka na Dysk używa sesji w tle iOS, więc rozpoczęte wysyłki kończą się po zawieszeniu
+  aplikacji. „Ponów wysyłki” ponawia zapisane, niezakończone zlecenia, także po restarcie.
+- Pliki są w **Pliki → ESP Cam Drive → ESPCam**. Pliki robocze (zaczynające się od kropki)
+  nie są pokazywane ani wysyłane. Dotknięcie pliku otwiera podgląd, ikona udostępniania eksportuje go.
+- Aplikacji iOS nie da się zbudować ani sprawdzić bez Xcode lub xtool: po zmianach
+  sprawdź ją na telefonie według listy „Sprawdzenie na telefonie i kamerze” powyżej.

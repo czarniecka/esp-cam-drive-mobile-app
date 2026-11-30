@@ -12,14 +12,22 @@
     </array>
     <key>NSLocalNetworkUsageDescription</key>
     <string>Aplikacja łączy się z kamerą ESP32-CAM w Twojej sieci WiFi.</string>
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_espcam._tcp</string>
+    </array>
+    <key>UIFileSharingEnabled</key>
+    <true/>
+    <key>LSSupportsOpeningDocumentsInPlace</key>
+    <true/>
     <key>UIBackgroundModes</key>
     <array>
         <string>location</string>
     </array>
     <key>NSLocationWhenInUseUsageDescription</key>
-    <string>Lokalizacja jest używana tylko po to, by aplikacja mogła działać w tle i cyklicznie pobierać zdjęcia z kamery. Pozycja nie jest zapisywana ani wysyłana.</string>
+    <string>Lokalizacja pozwala aplikacji działać w tle podczas cyklu i nagrywania. Gdy włączysz opcję GPS w ustawieniach, pozycja telefonu jest zapisywana w zdjęciach i filmach.</string>
     <key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
-    <string>Lokalizacja jest używana tylko po to, by aplikacja mogła działać w tle i cyklicznie pobierać zdjęcia z kamery. Pozycja nie jest zapisywana ani wysyłana.</string>
+    <string>Lokalizacja pozwala aplikacji działać w tle podczas cyklu i nagrywania. Gdy włączysz opcję GPS w ustawieniach, pozycja telefonu jest zapisywana w zdjęciach i filmach.</string>
     <key>NSAppTransportSecurity</key>
     <dict>
         <key>NSAllowsArbitraryLoads</key>
