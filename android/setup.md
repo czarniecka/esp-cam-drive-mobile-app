@@ -2,6 +2,15 @@
 
 Nov 14, 2026
 
+Instrukcja połączenia z hotspotem i zapisu GPS zdjęć: [URUCHOMIENIE.md](../URUCHOMIENIE.md).
+
+**Uwaga do konfiguracji Google:** obecny kod używa PKCE i własnego schematu URI.
+Google domyślnie blokuje taki powrót dla nowych klientów Android. Jeśli klient OAuth
+ma opcję **Custom URI scheme** w **Advanced Settings**, włącz ją. Jeśli opcja jest
+niedostępna lub logowanie nadal jest odrzucane, potrzebna jest migracja integracji
+do Google Identity Services / Authorization API. Client ID typu iOS nie jest
+sprawdzonym rozwiązaniem. [Wyjaśnienie Google](https://developers.googleblog.com/improving-user-safety-in-oauth-flows-through-new-oauth-custom-uri-scheme-restrictions/).
+
 ## Zanim zaczniesz
 
 Ta instrukcja pokazuje, jak zbudować aplikację ESP Cam Drive na Androida i wgrać ją na telefon. Są trzy wersje: Windows, Linux i macOS. Każda ma dwie części: konfigurację od zera i ponowne wgranie aplikacji. Na Androidzie jest dużo prościej niż na iPhonie: nie potrzebujesz Apple ID, Xcode ani żadnych obejść, a aplikacja nie wygasa po 7 dniach.
@@ -120,7 +129,7 @@ Select-String googleClientID $HOME\ESPCamDrive\app\src\main\java\com\ola\espcamd
 
 Ma pokazać Twój Client ID, a nie napis WKLEJ\_TUTAJ. Jeśli aplikacja była już zbudowana w 4a, w kroku 6 zostanie zbudowana ponownie z nowym Client ID.
 
-**Gdy Google odrzuca logowanie.** Po kliknięciu "Zaloguj się do Google" błąd o nieprawidłowym przekierowaniu (redirect\_uri) albo o niezgodnej aplikacji oznacza zwykle złą nazwę pakietu, zły SHA-1 albo Client ID wpisany do `Config.kt` z innego klienta. Poprawiasz dane w Google Cloud albo w `Config.kt` i budujesz aplikację ponownie. Client ID typu iOS (ten z aplikacji na iPhone'a) może zadziałać zamiast klienta Android, ale tego nie sprawdzaliśmy na żywo. Zalecany jest klient typu Android z 4b.
+**Gdy Google odrzuca logowanie.** Sprawdź nazwę pakietu, SHA-1 oraz zgodność Client ID w Google Cloud i `Config.kt`. Sprawdź również ograniczenie **Custom URI scheme** opisane na początku instrukcji: poprawne Client ID i SHA-1 nie wystarczą, jeśli Google blokuje metodę przekierowania. Po zmianie kodu przebuduj aplikację. Client ID typu iOS nie jest sprawdzonym zamiennikiem klienta Android.
 
 ### Krok 5. Włącz debugowanie USB na telefonie (tylko droga A)
 
