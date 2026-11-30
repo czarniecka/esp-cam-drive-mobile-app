@@ -19,7 +19,8 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = "1.0"
-        manifestPlaceholders["redirectScheme"] = clientId.split(".").reversed().joinToString(".")
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        manifestPlaceholders["redirectScheme"] = clientId.split(".").reversed().joinToString(".").lowercase()
     }
 
     buildTypes {
@@ -38,6 +39,12 @@ android {
 }
 
 dependencies {
+    implementation("androidx.exifinterface:exifinterface:1.4.2")
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20250517")
+    implementation("com.github.mik3y:usb-serial-for-android:3.12.0")
+    androidTestImplementation("androidx.test.ext:junit:1.2.1")
+    androidTestImplementation("androidx.test:runner:1.6.2")
     implementation(platform("androidx.compose:compose-bom:2025.06.01"))
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.material3:material3")

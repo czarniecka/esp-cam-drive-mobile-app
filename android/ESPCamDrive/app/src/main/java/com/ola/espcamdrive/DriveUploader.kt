@@ -6,6 +6,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -22,8 +24,9 @@ import java.util.UUID
 class DriveUploader(private val auth: GoogleAuth, private val scope: CoroutineScope) {
     private val mutex = Mutex()
     private val folderTasks = HashMap<String, Deferred<String>>()
+    private val uploads = Semaphore(2)
 
-    suspend fun upload(file: File, mime: String, folderName: String) {
+    suspend fun upload(file: File, mime: String, folderName: String) = uploads.withPermit {
         val folderID = folder(folderName)
         val token = auth.validAccessToken()
 

@@ -1,6 +1,12 @@
 package com.ola.espcamdrive
 
 import android.content.Context
+import android.content.Intent
+import android.Manifest
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.FileProvider
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -33,6 +39,7 @@ import androidx.compose.material.icons.filled.FiberManualRecord
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.StopCircle
 import androidx.compose.material.icons.filled.Videocam
@@ -85,6 +92,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.CancellationException
 import java.util.Locale
 
 private val Green = Color(0xFF34C759)
@@ -108,25 +116,49 @@ fun AppTheme(content: @Composable () -> Unit) {
 private class Prefs(ctx: Context) {
     private val p = ctx.getSharedPreferences("settings", Context.MODE_PRIVATE)
     var host by mutableStateOf(p.getString("host", "") ?: "")
+    var cameraId by mutableStateOf(p.getString("cameraId", "") ?: "")
     var folder by mutableStateOf(p.getString("folder", "ESP32-CAM") ?: "ESP32-CAM")
     var autoMode by mutableStateOf(p.getBoolean("autoMode", false))
     var interval by mutableStateOf(p.getFloat("intervalSec", 1f).toDouble())
+    var uploadVideo by mutableStateOf(p.getBoolean("uploadVideo", false))
     var deleteAfter by mutableStateOf(p.getBoolean("deleteAfter", true))
 
     fun save() = p.edit()
         .putString("host", host).putString("folder", folder)
+        .putString("cameraId", cameraId)
         .putBoolean("autoMode", autoMode).putFloat("intervalSec", interval.toFloat())
-        .putBoolean("deleteAfter", deleteAfter).apply()
+        .putBoolean("uploadVideo", uploadVideo).putBoolean("deleteAfter", deleteAfter).apply()
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ContentScreen(model: AppModel, activity: android.app.Activity, ensureNotifications: () -> Unit) {
     val prefs = remember { Prefs(activity) }
-    val scope = rememberCoroutineScope()
     var showSettings by remember { mutableStateOf(prefs.host.isBlank()) }
     val signedIn = model.auth.isSignedIn
     val hostEmpty = prefs.host.isBlank()
+
+    LaunchedEffect(Unit) {
+        val initialId = prefs.cameraId
+        val initialHost = prefs.host
+        if (initialId.isNotBlank() || initialHost.isBlank()) {
+            try {
+                val cameras = CameraDiscovery(activity).find()
+                val camera = if (initialId.isNotBlank()) cameras.find { it.deviceId == initialId }
+                    else cameras.singleOrNull()
+                if (camera != null && !model.busy && !model.autoRunning &&
+                    prefs.cameraId == initialId && prefs.host == initialHost) {
+                    prefs.host = camera.host
+                    prefs.cameraId = camera.deviceId
+                    prefs.save()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Manual IP and the explicit discovery/USB controls remain available.
+            }
+        }
+    }
 
     Scaffold(
         topBar = {
@@ -150,9 +182,19 @@ fun ContentScreen(model: AppModel, activity: android.app.Activity, ensureNotific
             item { ControlsSection(model, prefs, signedIn, hostEmpty, ensureNotifications) }
             if (prefs.autoMode && (model.autoRunning || model.autoStart != null)) item { StatsSection(model) }
             if (model.items.isNotEmpty()) {
-                item { SectionTitle("Ostatnie pliki") }
+                item {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text("Pliki (${model.items.size})", Modifier.weight(1f))
+                        TextButton(onClick = { model.retryUploads() }, enabled = signedIn) {
+                            Text("Ponów wysyłki")
+                        }
+                    }
+                }
                 items(model.items, key = { it.id }) { item ->
-                    ItemRow(item) { scope.launch { model.uploadItem(item.id, prefs.folder) } }
+                    ItemRow(item, item.id in model.sending,
+                        onOpen = { openMedia(activity, item, false) },
+                        onShare = { openMedia(activity, item, true) },
+                        onUpload = { model.sendItem(item.id, prefs.folder) })
                 }
             }
         }
@@ -173,13 +215,13 @@ private fun SectionTitle(text: String) {
 private fun SetupBanner(hostEmpty: Boolean, signedIn: Boolean, onOpen: () -> Unit) {
     val text = listOfNotNull(
         if (hostEmpty) "podaj adres IP kamery" else null,
-        if (signedIn) null else "zaloguj się do Google",
+        if (signedIn) null else "zaloguj się do Google, jeśli chcesz wysyłać pliki na Dysk",
     ).joinToString(", ").replaceFirstChar { it.uppercase() }
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Icon(Icons.Filled.Warning, null, tint = Orange, modifier = Modifier.size(18.dp))
-                Text("Najpierw skonfiguruj aplikację", color = Orange, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                Text("Konfiguracja aplikacji", color = Orange, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
             }
             Text(text, fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             TextButton(onClick = onOpen, contentPadding = androidx.compose.foundation.layout.PaddingValues(0.dp)) {
@@ -191,6 +233,12 @@ private fun SetupBanner(hostEmpty: Boolean, signedIn: Boolean, onOpen: () -> Uni
 
 @Composable
 private fun PreviewSection(model: AppModel) {
+    LaunchedEffect(model.geotagPhotos) {
+        while (model.geotagPhotos) {
+            model.photoLocation.tick()
+            kotlinx.coroutines.delay(1000)
+        }
+    }
     val statusColor = when {
         model.statusIsError -> Red
         model.autoRunning || model.recording -> Green
@@ -229,6 +277,30 @@ private fun PreviewSection(model: AppModel) {
                 Box(Modifier.padding(top = 5.dp).size(10.dp).clip(CircleShape).background(statusColor))
                 Text(model.status, fontSize = 13.sp)
             }
+            if (model.recording) {
+                Text("${model.connection} • ${String.format(Locale.getDefault(), "%.1f", model.fps)} FPS",
+                    modifier = Modifier.padding(horizontal = 8.dp), fontSize = 12.sp)
+            }
+            if (model.geotagPhotos) {
+                Text(model.photoLocation.status, fontSize = 12.sp,
+                    modifier = Modifier.padding(horizontal = 8.dp))
+            }
+            if (model.photoLocationResult.isNotEmpty()) {
+                Text("Ostatnie zdjęcie: ${model.photoLocationResult}", fontSize = 12.sp,
+                    modifier = Modifier.padding(horizontal = 8.dp))
+            }
+            if (model.videoLocationResult.isNotEmpty()) {
+                Text("GPS filmu: ${model.videoLocationResult}", fontSize = 12.sp,
+                    modifier = Modifier.padding(horizontal = 8.dp))
+            }
+            if (model.sending.isNotEmpty()) {
+                Text("Pliki w wysyłce: ${model.sending.size}", fontSize = 12.sp,
+                    modifier = Modifier.padding(horizontal = 8.dp))
+            }
+            model.uploadError?.let { error ->
+                Text(error, color = Orange, fontSize = 12.sp,
+                    modifier = Modifier.padding(horizontal = 8.dp))
+            }
         }
     }
 }
@@ -259,6 +331,14 @@ private fun ControlsSection(
                     else "Zdjęcie lub film pojawia się na liście, na Dysk wysyłasz je przyciskiem przy pliku.",
                     fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text("Wysyłaj fragmenty filmu na Dysk", Modifier.weight(1f))
+                    Switch(prefs.uploadVideo, { prefs.uploadVideo = it; prefs.save() },
+                        enabled = !lockMode && signedIn)
+                }
+                Text("Film zapisuje się co minutę. Podgląd działa również podczas nagrywania.",
+                    fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
 
                 if (prefs.autoMode) {
                     IntervalPicker(prefs.interval, enabled = !model.autoRunning) { prefs.interval = it; prefs.save() }
@@ -317,7 +397,10 @@ private fun ControlsSection(
                         }
                     } else {
                         OutlinedButton(
-                            onClick = { scope.launch { model.startRecording(prefs.host, prefs.autoMode, prefs.folder) } },
+                            onClick = {
+                                ensureNotifications()
+                                model.startRecording(prefs.host, prefs.uploadVideo && signedIn, prefs.folder)
+                            },
                             enabled = !(model.busy || model.autoRunning || hostEmpty),
                             modifier = Modifier.weight(1f).height(48.dp),
                         ) {
@@ -387,11 +470,11 @@ private fun StatTile(value: String, label: String, modifier: Modifier = Modifier
 }
 
 @Composable
-private fun ItemRow(item: Item, onUpload: () -> Unit) {
+private fun ItemRow(item: Item, sending: Boolean, onOpen: () -> Unit, onShare: () -> Unit, onUpload: () -> Unit) {
     Card(Modifier.fillMaxWidth(), colors = CardDefaults.cardColors()) {
         Row(Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             Box(
-                Modifier.size(56.dp).clip(RoundedCornerShape(8.dp))
+                Modifier.size(56.dp).clickable(onClick = onOpen).clip(RoundedCornerShape(8.dp))
                     .background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.15f)),
                 contentAlignment = Alignment.Center,
             ) {
@@ -400,10 +483,32 @@ private fun ItemRow(item: Item, onUpload: () -> Unit) {
                 else Icon(if (item.isVideo) Icons.Filled.Videocam else Icons.Filled.Image, null,
                     tint = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            Text(item.file.name, fontSize = 13.sp, modifier = Modifier.weight(1f))
+            Column(Modifier.weight(1f).clickable(onClick = onOpen)) {
+                Text(item.file.name, fontSize = 13.sp)
+                Text(if (sending) "Wysyłanie…" else "Otwórz", fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            IconButton(onClick = onShare) { Icon(Icons.Filled.Share, "Udostępnij") }
             if (item.uploaded) Icon(Icons.Filled.CloudDone, "Wysłano", tint = Green)
-            else IconButton(onClick = onUpload) { Icon(Icons.Filled.CloudUpload, "Wyślij na Dysk") }
+            else IconButton(onClick = onUpload, enabled = !sending) {
+                Icon(Icons.Filled.CloudUpload, "Wyślij na Dysk")
+            }
         }
+    }
+}
+
+private fun openMedia(context: Context, item: Item, share: Boolean) {
+    try {
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.files", item.file)
+        val mime = if (item.isVideo) "video/mp4" else "image/jpeg"
+        val intent = if (share) Intent(Intent.ACTION_SEND).apply {
+            type = mime
+            putExtra(Intent.EXTRA_STREAM, uri)
+        } else Intent(Intent.ACTION_VIEW).setDataAndType(uri, mime)
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        context.startActivity(if (share) Intent.createChooser(intent, "Udostępnij nagranie") else intent)
+    } catch (e: Exception) {
+        Toast.makeText(context, "Nie można otworzyć pliku. Zainstaluj odtwarzacz lub sprawdź, czy plik istnieje.", Toast.LENGTH_LONG).show()
     }
 }
 
@@ -411,6 +516,15 @@ private fun ItemRow(item: Item, onUpload: () -> Unit) {
 @Composable
 private fun SettingsSheet(model: AppModel, prefs: Prefs, activity: android.app.Activity, onDone: () -> Unit) {
     val scope = rememberCoroutineScope()
+    val locationPermission = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        model.updateGeotagPhotos(model.photoLocation.hasPermission)
+        if (!model.photoLocation.hasPermission) {
+            Toast.makeText(activity, "Brak zgody na lokalizację. Zdjęcia i filmy będą bez GPS; zgodę możesz zmienić w ustawieniach Androida.",
+                Toast.LENGTH_LONG).show()
+        }
+    }
     ModalBottomSheet(
         onDismissRequest = onDone,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
@@ -425,15 +539,45 @@ private fun SettingsSheet(model: AppModel, prefs: Prefs, activity: android.app.A
             }
 
             SectionTitle("Kamera ESP32-CAM")
+            val setupEnabled = !model.busy && !model.autoRunning
+            UsbSetupSection(enabled = setupEnabled) { camera ->
+                prefs.host = camera.host
+                prefs.cameraId = camera.deviceId
+                prefs.save()
+            }
+            HorizontalDivider()
+            CameraDiscoverySection(enabled = setupEnabled) { camera ->
+                prefs.host = camera.host
+                prefs.cameraId = camera.deviceId
+                prefs.save()
+            }
             OutlinedTextField(
-                prefs.host, { prefs.host = it },
+                prefs.host, { prefs.host = it; prefs.cameraId = "" },
                 label = { Text("Adres IP, np. 192.168.1.50") },
                 singleLine = true,
+                enabled = setupEnabled,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
                 modifier = Modifier.fillMaxWidth(),
             )
-            Text("Telefon musi być w tej samej sieci WiFi co kamera. Kamera musi działać ze szkicem Arduino CameraWebServer.",
+            Text("Telefon i kamera muszą mieć łączność w tej samej sieci WiFi. Konfiguracja USB i wyszukiwanie wymagają firmware ESPCamDrive; ręczne IP działa także z CameraWebServer.",
                 fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+
+            HorizontalDivider()
+            SectionTitle("Lokalizacja zdjęć i filmów")
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text("Zapisuj GPS telefonu w zdjęciach i filmach", Modifier.weight(1f))
+                Switch(model.geotagPhotos, { enabled ->
+                    if (enabled && !model.photoLocation.hasPermission) {
+                        locationPermission.launch(arrayOf(
+                            Manifest.permission.ACCESS_FINE_LOCATION,
+                            Manifest.permission.ACCESS_COARSE_LOCATION,
+                        ))
+                    } else model.updateGeotagPhotos(enabled)
+                }, enabled = !model.busy && !model.autoRunning)
+            }
+            Text("Wybierz dokładną lokalizację. Telefon powinien być blisko kamery. Zdjęcia zapisują GPS w EXIF, a wszystkie fragmenty filmu — tę samą pozycję z chwili naciśnięcia Nagrywaj. Pozycja starsza niż 30 s jest pomijana; brak GPS nie blokuje zapisu. Współrzędne zostają również w pliku wysłanym na Dysk lub udostępnionym.",
+                fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (model.geotagPhotos) Text(model.photoLocation.status, fontSize = 12.sp)
 
             HorizontalDivider()
             SectionTitle("Dysk Google")

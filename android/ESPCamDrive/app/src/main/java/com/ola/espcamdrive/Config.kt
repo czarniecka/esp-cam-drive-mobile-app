@@ -12,7 +12,7 @@ object Config {
 
     /** Schemat przekierowania Google = odwrócony Client ID. */
     val redirectScheme: String
-        get() = googleClientID.split(".").reversed().joinToString(".")
+        get() = googleClientID.split(".").reversed().joinToString(".").lowercase()
     val redirectURI: String get() = "$redirectScheme:/oauth2redirect"
 }
 

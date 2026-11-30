@@ -54,6 +54,16 @@ class MainActivity : ComponentActivity() {
         leftApp = true
     }
 
+    override fun onStart() {
+        super.onStart()
+        model.setActivityVisible(true)
+    }
+
+    override fun onStop() {
+        model.setActivityVisible(false)
+        super.onStop()
+    }
+
     override fun onResume() {
         super.onResume()
         // Wróciliśmy z przeglądarki bez przekierowania = użytkownik zamknął logowanie.
