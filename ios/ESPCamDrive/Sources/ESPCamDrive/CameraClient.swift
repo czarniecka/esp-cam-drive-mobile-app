@@ -110,7 +110,6 @@ enum MJPEGRecorder {
     static func record(
         camera: CameraClient,
         stop: StopFlag,
-        segmentSeconds: Double = 60,
         recordingLocation: CLLocation? = nil,
         newFile: @MainActor () -> URL,
         onPreview: @MainActor (UIImage, Double) -> Void,
@@ -120,6 +119,7 @@ enum MJPEGRecorder {
 
         var segment: Mp4Segment?
         var segmentStart = ContinuousClock.now
+        var spaceCheckedAt = segmentStart
         var lastPreview = ContinuousClock.now - .seconds(1)
         var sampleStart = ContinuousClock.now
         var sampleFrames = 0
@@ -142,9 +142,6 @@ enum MJPEGRecorder {
                     let now = ContinuousClock.now
                     lastFrame = now
 
-                    if segment != nil && now - segmentStart >= .seconds(segmentSeconds) {
-                        try await finishSegment()
-                    }
                     if segment == nil {
                         let file = await newFile()
                         // Zostawiamy miejsce na finalizację i inne aplikacje; nie zapełniamy dysku do końca.
@@ -154,6 +151,13 @@ enum MJPEGRecorder {
                         segment = try Mp4Segment(target: file, width: cg.width, height: cg.height,
                                                  location: recordingLocation)
                         segmentStart = now
+                        spaceCheckedAt = now
+                    } else if now - spaceCheckedAt >= .seconds(5), let target = segment?.target {
+                        spaceCheckedAt = now
+                        if freeSpace(at: target.deletingLastPathComponent()) < minFreeBytes {
+                            try await finishSegment()
+                            throw AppError("Za mało miejsca na dalsze nagrywanie (wymagane 100 MB)")
+                        }
                     }
                     try segment?.addFrame(cg, at: now - segmentStart)
 
@@ -199,7 +203,7 @@ enum MJPEGRecorder {
 /// Jeden fragment filmu: koder H.264 zapisujący do ukrytego pliku roboczego,
 /// który po zakończeniu zmienia nazwę na docelową. Klatki dostają znaczniki czasu rzeczywistego.
 final class Mp4Segment {
-    private let target: URL
+    fileprivate let target: URL
     private let partial: URL
     private let writer: AVAssetWriter
     private let input: AVAssetWriterInput

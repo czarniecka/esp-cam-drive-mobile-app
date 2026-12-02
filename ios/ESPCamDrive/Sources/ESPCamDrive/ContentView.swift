@@ -1,5 +1,6 @@
 import QuickLook
 import SwiftUI
+import UIKit
 
 /// Odświeża widok, gdy zmieni się stan logowania do Google.
 private struct WithAuth<Content: View>: View {
@@ -15,7 +16,8 @@ struct ContentView: View {
     @AppStorage("folder") private var folder = "ESP32-CAM"
     @AppStorage("autoMode") private var autoMode = false
     @AppStorage("intervalSec") private var interval = 1.0
-    @AppStorage("uploadVideo") private var uploadVideo = false
+    @AppStorage("projectAutoUpload") private var projectAutoUpload = false
+    @AppStorage("recordingShortcut") private var recordingShortcut = ""
     @AppStorage("deleteAfter") private var deleteAfter = true
     @Environment(\.scenePhase) private var scenePhase
     @State private var showSettings = false
@@ -27,7 +29,7 @@ struct ContentView: View {
         NavigationStack {
             WithAuth(auth: model.auth) { signedIn in
                 List {
-                    if hostEmpty || !signedIn { setupBanner(signedIn: signedIn) }
+                    if hostEmpty || (!signedIn && autoMode) { setupBanner(signedIn: signedIn) }
                     previewSection
                     controlsSection(signedIn: signedIn)
                     if autoMode && (model.autoRunning || model.autoStart != nil) { statsSection }
@@ -48,6 +50,12 @@ struct ContentView: View {
             }
             .onAppear { if hostEmpty { showSettings = true } }
             .onChange(of: scenePhase) { model.setSceneActive($0 == .active) }
+            .onChange(of: projectAutoUpload) { _ in model.projectModeChanged() }
+            .onOpenURL { url in
+                guard !recordingShortcut.isEmpty,
+                      url.absoluteString == "espcamdrive://toggle-recording/\(recordingShortcut)" else { return }
+                model.toggleRecording(host: host)
+            }
             .task { await findSavedCamera() }
         }
     }
@@ -165,9 +173,11 @@ struct ContentView: View {
                  : "Zdjęcie lub film pojawia się na liście, na Dysk wysyłasz je przyciskiem przy pliku.")
                 .font(.footnote).foregroundStyle(.secondary)
 
-            Toggle("Wysyłaj fragmenty filmu na Dysk", isOn: $uploadVideo)
-                .disabled(model.autoRunning || model.recording || !signedIn)
-            Text("Film zapisuje się co minutę. Podgląd działa również podczas nagrywania.")
+            if projectAutoUpload && !model.projectQueue.isEmpty {
+                Text("Filmy w kolejce na Wi-Fi: \(model.projectQueue.count)")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+            Text("Film zapisuje się na telefonie po zakończeniu nagrania. Po przerwie w połączeniu aplikacja zapisuje dotychczasowy obraz i próbuje połączyć się ponownie.")
                 .font(.footnote).foregroundStyle(.secondary)
 
             if autoMode {
@@ -189,7 +199,7 @@ struct ContentView: View {
                     .listRowBackground(Color.clear)
             }
 
-            manualButtons(signedIn: signedIn)
+            manualButtons
                 .listRowBackground(Color.clear)
         }
     }
@@ -213,7 +223,7 @@ struct ContentView: View {
         }
     }
 
-    private func manualButtons(signedIn: Bool) -> some View {
+    private var manualButtons: some View {
         HStack(spacing: 12) {
             Button {
                 Task { await model.photo(host: host, autoUpload: autoMode, folder: folder) }
@@ -228,7 +238,7 @@ struct ContentView: View {
                 }
             } else {
                 Button {
-                    model.startRecording(host: host, autoUpload: uploadVideo && signedIn, folder: folder)
+                    model.toggleRecording(host: host)
                 } label: {
                     Label("Nagrywaj", systemImage: "record.circle").frame(maxWidth: .infinity)
                 }
@@ -263,6 +273,8 @@ struct ContentView: View {
         Section {
             ForEach(model.items) { item in
                 ItemRow(item: item, sending: model.sending.contains(item.id),
+                        queued: model.projectQueue.contains(item.id),
+                        canUpload: item.isVideo ? model.projectSettings != nil : signedIn,
                         onOpen: { preview = PreviewTarget(url: item.url) },
                         onUpload: { model.sendItem(item.id, folder: folder) })
             }
@@ -272,7 +284,7 @@ struct ContentView: View {
                 Spacer()
                 Button("Ponów wysyłki") { model.retryUploads() }
                     .textCase(nil)
-                    .disabled(!signedIn)
+                    .disabled(!signedIn && (model.projectSettings == nil || model.projectQueue.isEmpty))
             }
         }
     }
@@ -287,9 +299,14 @@ private struct SettingsView: View {
     @AppStorage("cameraId") private var cameraId = ""
     @AppStorage("folder") private var folder = "ESP32-CAM"
     @Environment(\.dismiss) private var dismiss
+    @AppStorage("projectAutoUpload") private var projectAutoUpload = false
+    @AppStorage("recordingShortcut") private var recordingShortcut = ""
     @State private var searching = false
     @State private var cameras: [CameraConnection] = []
     @State private var discoveryStatus = ""
+    @State private var projectEndpoint = ""
+    @State private var projectKey = ""
+    @State private var shortcutCopied = false
 
     private var setupEnabled: Bool { !model.busy && !model.autoRunning }
 
@@ -339,12 +356,62 @@ private struct SettingsView: View {
                 }
 
                 Section {
+                    TextField("Adres Apps Script (/exec)", text: $projectEndpoint)
+                        .keyboardType(.URL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    SecureField(model.projectSettings == nil ? "Klucz wysyłki" : "Nowy klucz wysyłki", text: $projectKey)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    Button("Zapisz ustawienia Dysku projektu") {
+                        model.saveProjectSettings(endpoint: projectEndpoint, key: projectKey)
+                        projectKey = ""
+                    }
+                    .disabled(projectEndpoint.isEmpty || projectKey.isEmpty || !model.sending.isEmpty)
+                    if model.projectSettings != nil {
+                        Button("Usuń konfigurację Dysku projektu", role: .destructive) {
+                            model.removeProjectSettings()
+                            projectEndpoint = ""
+                        }
+                        .disabled(!model.sending.isEmpty)
+                    }
+                    Picker("Wysyłka filmów", selection: $projectAutoUpload) {
+                        Text("Ręcznie przez Wi-Fi").tag(false)
+                        Text("Automatycznie przez Wi-Fi").tag(true)
+                    }
+                } header: {
+                    Text("Dysk projektu")
+                } footer: {
+                    Text("Filmy pozostają na iPhonie. W trybie automatycznym aplikacja wysyła kolejkę, gdy jest otwarta i Wi-Fi ma dostęp do internetu.")
+                }
+
+                Section {
+                    Button(shortcutCopied ? "Skopiowano adres skrótu" : "Kopiuj adres skrótu nagrywania") {
+                        if recordingShortcut.isEmpty { recordingShortcut = UUID().uuidString.lowercased() }
+                        UIPasteboard.general.setItems(
+                            [["public.utf8-plain-text": "espcamdrive://toggle-recording/\(recordingShortcut)"]],
+                            options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(300)])
+                        shortcutCopied = true
+                    }
+                    if !recordingShortcut.isEmpty {
+                        Button("Wyłącz skrót", role: .destructive) {
+                            recordingShortcut = ""
+                            shortcutCopied = false
+                        }
+                    }
+                } header: {
+                    Text("Przycisk czynności")
+                } footer: {
+                    Text("W Skrótach utwórz skrót z akcją Otwórz adresy URL i wklej skopiowany adres. Przypisz skrót do Przycisku czynności w ustawieniach iPhone’a.")
+                }
+
+                Section {
                     GoogleRow(auth: auth) { Task { await model.signIn() } }
                     TextField("Folder na Dysku", text: $folder)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                 } header: {
-                    Text("Dysk Google")
+                    Text("Dysk Google dla zdjęć")
                 } footer: {
                     Text("Aplikacja widzi tylko foldery i pliki, które sama utworzyła. Jeśli folder o tej nazwie nie istnieje, zostanie założony.")
                 }
@@ -357,6 +424,7 @@ private struct SettingsView: View {
                 }
             }
             .navigationTitle("Ustawienia")
+            .onAppear { projectEndpoint = model.projectSettings?.endpoint.absoluteString ?? "" }
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
@@ -448,6 +516,8 @@ private struct QuickLookView: UIViewControllerRepresentable {
 private struct ItemRow: View {
     let item: Item
     let sending: Bool
+    let queued: Bool
+    let canUpload: Bool
     let onOpen: () -> Void
     let onUpload: () -> Void
 
@@ -468,7 +538,7 @@ private struct ItemRow: View {
 
                     VStack(alignment: .leading, spacing: 2) {
                         Text(item.url.lastPathComponent).font(.footnote)
-                        Text(sending ? "Wysyłanie…" : "Otwórz")
+                        Text(sending ? "Wysyłanie…" : queued ? "W kolejce" : "Otwórz")
                             .font(.caption2).foregroundStyle(.secondary)
                     }
                     Spacer(minLength: 0)
@@ -484,7 +554,7 @@ private struct ItemRow: View {
             } else {
                 Button(action: onUpload) { Image(systemName: "icloud.and.arrow.up") }
                     .buttonStyle(.borderless)
-                    .disabled(sending)
+                    .disabled(sending || !canUpload)
             }
         }
     }

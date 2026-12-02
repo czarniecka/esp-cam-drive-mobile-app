@@ -101,8 +101,6 @@ Zatrzymanie przy braku danych może potrwać około 5 s plus czas finalizacji MP
 ## iPhone
 
 Instalacja i pierwsze uruchomienie: [ios/setup.md](ios/setup.md). Projekt: `ios/ESPCamDrive` (SwiftUI, iOS 16+).
-Aplikacja działa tak samo jak wersja Android: te same ekrany, tryby i teksty.
-Opis nagrywania, wysyłki i lokalizacji z sekcji Android dotyczy również iPhone'a, z różnicami:
 
 - **Konfiguracja Wi-Fi kamery po USB jest tylko na Androidzie.** iPhone nie obsługuje USB OTG
   dla płytki ESP32. Skonfiguruj sieć kamery raz z komputera (kroki w
@@ -110,14 +108,16 @@ Opis nagrywania, wysyłki i lokalizacji z sekcji Android dotyczy również iPhon
   a potem wpisz IP ręcznie lub użyj wyszukiwania. Wyszukiwanie
   kamer w Wi-Fi („Znajdź kamery w Wi-Fi” i automatyczne odnalezienie po zmianie IP) działa tak samo;
   przy pierwszym uruchomieniu iOS zapyta o dostęp do sieci lokalnej.
-- Film jest kodowany do MP4/H.264 przez AVFoundation i dzielony na fragmenty po około 60 sekund.
+- Film jest kodowany do MP4/H.264 przez AVFoundation. Plik jest finalizowany po zatrzymaniu
+  nagrania lub po utracie strumienia. Po ponownym połączeniu aplikacja zapisuje nowy plik.
   Pozycja w MP4 jest zapisywana jako metadane lokalizacji (`udta/loci`), a w zdjęciach jako EXIF GPS.
 - Nagrywanie i cykl działają po zgaszeniu ekranu dzięki lokalizacji w tle (zamiast usługi
   pierwszoplanowej): zezwól na lokalizację dla aplikacji i nie zamykaj jej z przełącznika aplikacji.
-  Zatrzymanie jest przyciskiem w aplikacji, nie z powiadomienia.
-- Wysyłka na Dysk używa sesji w tle iOS, więc rozpoczęte wysyłki kończą się po zawieszeniu
-  aplikacji. „Ponów wysyłki” ponawia zapisane, niezakończone zlecenia, także po restarcie.
+  Możesz też rozpocząć i zakończyć nagrywanie skrótem przypisanym do Przycisku czynności.
+- MP4 można wysyłać ręcznie lub automatycznie przez Wi-Fi na Dysk projektu po skonfigurowaniu
+  Apps Script. Automatyczna kolejka jest zapamiętywana i wznawiana przy otwartej aplikacji.
+  Filmy pozostają na telefonie po wysyłce. Zdjęcia mają osobne logowanie do Google.
 - Pliki są w **Pliki → ESP Cam Drive → ESPCam**. Pliki robocze (zaczynające się od kropki)
   nie są pokazywane ani wysyłane. Dotknięcie pliku otwiera podgląd, ikona udostępniania eksportuje go.
 - Aplikacji iOS nie da się zbudować ani sprawdzić bez Xcode lub xtool: po zmianach
-  sprawdź ją na telefonie według listy „Sprawdzenie na telefonie i kamerze” powyżej.
+  sprawdź ją na telefonie według [instrukcji iOS](ios/setup.md#po-instalacji-kamera-i-pierwsze-uruchomienie).

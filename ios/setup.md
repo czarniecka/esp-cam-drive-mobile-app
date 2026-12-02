@@ -12,7 +12,8 @@ Ta instrukcja pokazuje, jak zbudować aplikację ESP Cam Drive bez Maca i wgrać
 - Apple ID. To jest adres e-mail konta. Wystarczy darmowe konto, ale lepiej założyć osobne, zapasowe, bo xtool używa nieoficjalnych interfejsów Apple.
 - Ok. 60 GB wolnego miejsca. Sam plik Xcode.xip ma kilkanaście GB, a po nim powstaje jeszcze SDK.
 - Paczkę ESPCamDrive.zip z kodem aplikacji.
-- Client ID z Google Cloud (typ klienta: iOS), jeśli chcesz wysyłać pliki na Dysk Google.
+- Client ID z Google Cloud (typ klienta iOS), jeśli chcesz wysyłać zdjęcia bezpośrednio
+  na Dysk Google. Do filmów użyj adresu Apps Script i klucza Dysku projektu.
 
 **Gdzie wpisywać komendy**
 
@@ -612,7 +613,7 @@ Ta część dotyczy samej aplikacji i kamery, bez względu na to, czy budowałe�
 2. **Połącz iPhone'a z tą samą siecią Wi-Fi co kamera** (2,4 GHz lub 5 GHz tego samego routera, bez izolacji klientów).
 3. **Otwórz aplikację.** Przy pierwszym uruchomieniu iOS zapyta o dostęp do sieci lokalnej: zezwól, bo bez tego aplikacja nie widzi kamery.
 4. **Ustawienia (ikona koła zębatego) → Znajdź kamery w Wi-Fi**, wybierz kamerę z listy. Jeśli lista jest pusta, wpisz adres IP odczytany przy konfiguracji.
-5. **Opcjonalnie: Dysk Google** (Zaloguj się do Google) i **GPS** (przełącznik „Zapisuj GPS telefonu w zdjęciach i filmach”; zezwól na lokalizację, wybierz dokładną).
+5. **Opcjonalnie włącz GPS** (przełącznik „Zapisuj GPS telefonu w zdjęciach i filmach”; zezwól na lokalizację, wybierz dokładną).
 6. **Sprawdź:** naciśnij „Zdjęcie”, potem „Nagrywaj” i „Zakończ”. Pliki pojawią się na liście, a także w aplikacji Pliki → ESP Cam Drive → ESPCam.
 
 Jeśli kamery nie widać:
@@ -622,6 +623,32 @@ Jeśli kamery nie widać:
 - Po zmianie routera lub hasła Wi-Fi powtórz konfigurację z punktu 1.
 
 Nagrywanie i cykl działają po zgaszeniu ekranu dzięki lokalizacji w tle: zezwól aplikacji na lokalizację i nie zamykaj jej z przełącznika aplikacji. Zatrzymujesz je przyciskiem w aplikacji.
+
+### Dysk projektu dla nagrań
+
+1. Wdróż [backend Apps Script](../backend/apps-script/README.md) na koncie właściciela Dysku.
+2. Na iPhonie otwórz **Ustawienia → Dysk projektu**. Wklej adres wdrożenia kończący się na
+   `/exec` i klucz przypisany do tej osoby. Klucz jest zapisywany w pęku kluczy iOS.
+3. Wybierz **Ręcznie przez Wi-Fi** i użyj ikony chmury przy MP4, albo wybierz
+   **Automatycznie przez Wi-Fi**. W trybie automatycznym nowe pliki trafiają do kolejki,
+   która jest wznawiana przy otwartej aplikacji po odzyskaniu Wi-Fi z internetem.
+4. Nagraj krótki film i sprawdź, czy jest na liście w aplikacji oraz w folderze projektu na Dysku.
+   Następnie powtórz próbę na Wi-Fi bez internetu i sprawdź kolejkę po odzyskaniu dostępu.
+
+Lokalna kopia MP4 zostaje w **Pliki → ESP Cam Drive → ESPCam** także po udanej wysyłce.
+Zrzuty JPEG nadal korzystają z osobnego logowania do Google.
+
+### Skrót na Przycisku czynności
+
+1. W ustawieniach ESP Cam Drive wybierz **Przycisk czynności → Kopiuj adres skrótu nagrywania**.
+2. W aplikacji **Skróty** utwórz nowy skrót i nazwij go np. **Nagrywanie ESP**.
+   Dodaj akcję **Otwórz adresy URL** i wklej skopiowany adres.
+3. W iOS otwórz **Ustawienia → Przycisk czynności → Skrót** i wybierz **Nagrywanie ESP**.
+4. Na odblokowanym iPhonie przytrzymaj przycisk, aby otworzyć aplikację i zacząć nagrywanie.
+   Przytrzymaj ponownie, żeby zakończyć. Sprawdź również próbę nagrania dłuższego niż minuta.
+
+Sesja przy stabilnym połączeniu zapisuje jeden MP4. Jeśli połączenie z kamerą się zerwie,
+aplikacja zapisze dotychczasowe nagranie i po odzyskaniu obrazu zacznie kolejny plik.
 
 ## Najczęstsze pytania
 

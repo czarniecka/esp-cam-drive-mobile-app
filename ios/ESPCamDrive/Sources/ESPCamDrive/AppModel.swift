@@ -1,6 +1,7 @@
 import Combine
 import CoreLocation
 import Foundation
+import Network
 import UIKit
 
 struct Item: Identifiable {
@@ -17,7 +18,7 @@ struct Item: Identifiable {
 final class AppModel: ObservableObject {
     // Ogólne
     @Published var items: [Item] = []
-    @Published var status = "Skonfiguruj kamerę i konto Google (ikona ⚙︎)"
+    @Published var status = "Skonfiguruj kamerę (ikona ⚙︎)"
     @Published var statusIsError = false
     @Published var busy = false
     @Published var recording = false
@@ -26,6 +27,8 @@ final class AppModel: ObservableObject {
     @Published var connection = "Gotowa"
     @Published var sending: Set<String> = []
     @Published var uploadError: String?
+    @Published private(set) var projectSettings = ProjectDriveSettings.saved
+    @Published private(set) var projectQueue: Set<String> = []
     @Published var lastImage: UIImage?
 
     // Tryb cykliczny
@@ -46,6 +49,10 @@ final class AppModel: ObservableObject {
 
     let auth = GoogleAuth()
     private lazy var drive = DriveUploader(auth: auth)
+    private let projectDrive = ProjectDrive()
+    private let wifiMonitor = NWPathMonitor(requiredInterfaceType: .wifi)
+    private var wifiAvailable = false
+    private var projectRetry: Task<Void, Never>?
     private let library = UserDefaults.standard
     private var autoTask: Task<Void, Never>?
     private var stopFlag: StopFlag?
@@ -66,6 +73,17 @@ final class AppModel: ObservableObject {
             Task { @MainActor in self?.authorizationChanged() }
         }
         items = restoreItems()
+        projectQueue = Set(items.filter {
+            $0.isVideo && !$0.uploaded && library.bool(forKey: "project-pending:\($0.id)")
+        }.map(\.id))
+        wifiMonitor.pathUpdateHandler = { [weak self] path in
+            let available = path.status == .satisfied
+            Task { @MainActor in
+                self?.wifiAvailable = available
+                self?.scheduleProjectUploads()
+            }
+        }
+        wifiMonitor.start(queue: DispatchQueue(label: "ESPCamDrive.WiFi"))
         refreshLocation()
     }
 
@@ -79,6 +97,7 @@ final class AppModel: ObservableObject {
     func setSceneActive(_ active: Bool) {
         sceneActive = active
         refreshLocation()
+        scheduleProjectUploads()
     }
 
     private func refreshLocation() {
@@ -147,9 +166,17 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// Nagrywa, dopóki nie wywołasz stopRecording(). Film jest zapisywany we fragmentach
-    /// po ok. 60 s, a pętla żyje w modelu, więc zamknięcie ekranu jej nie przerywa.
-    func startRecording(host: String, autoUpload: Bool, folder: String) {
+    func toggleRecording(host: String) {
+        if recording {
+            stopRecording()
+        } else if host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            setStatus("Najpierw ustaw adres kamery.", error: true)
+        } else {
+            startRecording(host: host)
+        }
+    }
+
+    private func startRecording(host: String) {
         guard !busy, !autoRunning, !recording else { return }
         // Pozycja jest pobierana raz, przed połączeniem, i zostaje dla wszystkich fragmentów.
         let location = geotagPhotos ? photoLocation.snapshot() : nil
@@ -169,10 +196,10 @@ final class AppModel: ObservableObject {
         recordedSegments = 0
         let flag = StopFlag()
         stopFlag = flag
-        Task { await runRecording(host: host, autoUpload: autoUpload, folder: folder, flag: flag, location: location) }
+        Task { await runRecording(host: host, flag: flag, location: location) }
     }
 
-    private func runRecording(host: String, autoUpload: Bool, folder: String,
+    private func runRecording(host: String,
                               flag: StopFlag, location: CLLocation?) async {
         let started = Date()
         let ticker = Task {
@@ -199,7 +226,7 @@ final class AppModel: ObservableObject {
                             self?.handlePreview(image, measuredFps, flag: flag)
                         },
                         onSegment: { [weak self] file in
-                            self?.handleSegment(file, autoUpload: autoUpload, folder: folder)
+                            self?.handleSegment(file)
                         })
                 } catch is CameraDisconnected {
                     if flag.isSet { break }
@@ -214,8 +241,11 @@ final class AppModel: ObservableObject {
                     }
                 }
             }
-            setStatus(recordedSegments > 0 ? "Zapisano fragmenty filmu: \(recordedSegments)"
-                                           : "Zatrzymano — brak nagrania")
+            switch recordedSegments {
+            case 0: setStatus("Zatrzymano - brak nagrania")
+            case 1: setStatus("Film zapisany na telefonie")
+            default: setStatus("Zapisano \(recordedSegments) pliki po przerwach w połączeniu")
+            }
         } catch {
             setStatus("Nagrywanie zatrzymane: \(error.pl). Zapisane fragmenty pozostają na telefonie.", error: true)
         }
@@ -233,21 +263,109 @@ final class AppModel: ObservableObject {
         fps = measuredFps
         if !flag.isSet && connection != "Połączono" {
             connection = "Połączono"
-            setStatus("Nagrywam — zapis fragmentów co minutę")
+            setStatus("Nagrywam")
         }
         recordRetries = 0
     }
 
-    private func handleSegment(_ file: URL, autoUpload: Bool, folder: String) {
+    private func handleSegment(_ file: URL) {
         recordedSegments += 1
         let item = Item(url: file, isVideo: true)
         insert(item)
-        if autoUpload { Task { await uploadItem(item.id, folder: folder) } }
+        if library.bool(forKey: "projectAutoUpload") {
+            library.set(true, forKey: "project-pending:\(item.id)")
+            projectQueue.insert(item.id)
+            scheduleProjectUploads()
+        }
     }
 
     func stopRecording() {
         stopFlag?.set()
         setStatus("Kończę nagrywanie…")
+    }
+
+    // MARK: Dysk projektu (MP4)
+
+    func saveProjectSettings(endpoint: String, key: String) {
+        guard sending.isEmpty else { return }
+        do {
+            let settings = try ProjectDriveSettings(endpoint: endpoint, key: key)
+            try settings.save()
+            projectSettings = settings
+            setStatus("Zapisano ustawienia Dysku projektu")
+            scheduleProjectUploads()
+        } catch {
+            setStatus(error.pl, error: true)
+        }
+    }
+
+    func removeProjectSettings() {
+        guard sending.isEmpty else { return }
+        do {
+            try ProjectDriveSettings.remove()
+            projectSettings = nil
+        } catch {
+            setStatus(error.pl, error: true)
+        }
+    }
+
+    func projectModeChanged() {
+        if !library.bool(forKey: "projectAutoUpload") { projectRetry?.cancel() }
+        scheduleProjectUploads()
+    }
+
+    private func scheduleProjectUploads() {
+        guard projectRetry == nil, sceneActive, wifiAvailable, projectSettings != nil,
+              library.bool(forKey: "projectAutoUpload"), !projectQueue.isEmpty else { return }
+        projectRetry = Task { [weak self] in
+            guard let self else { return }
+            await self.drainProjectQueue()
+        }
+    }
+
+    private func drainProjectQueue() async {
+        defer { projectRetry = nil }
+        while !Task.isCancelled, sceneActive, wifiAvailable,
+              library.bool(forKey: "projectAutoUpload"),
+              let item = items.reversed().first(where: {
+                  projectQueue.contains($0.id) && !sending.contains($0.id)
+              }) {
+            if !(await uploadProjectItem(item)) {
+                do { try await Task.sleep(for: .seconds(45)) }
+                catch { return }
+            }
+        }
+    }
+
+    private func uploadProjectItem(_ item: Item) async -> Bool {
+        guard let settings = projectSettings else {
+            setStatus("Ustaw adres i klucz Dysku projektu.", error: true)
+            return false
+        }
+        guard wifiAvailable else {
+            setStatus("Połącz się z Wi-Fi, aby wysłać film. Plik jest na telefonie.", error: true)
+            return false
+        }
+        guard items.first(where: { $0.id == item.id })?.uploaded == false,
+              !sending.contains(item.id) else { return true }
+        sending.insert(item.id)
+        defer { sending.remove(item.id) }
+        do {
+            try await projectDrive.upload(item.url, settings: settings)
+            library.set(true, forKey: "sent:\(item.id)")
+            library.removeObject(forKey: "project-pending:\(item.id)")
+            library.removeObject(forKey: "pending:\(item.id)")
+            projectQueue.remove(item.id)
+            projectDrive.clearSession(item.url, settings: settings)
+            if let index = items.firstIndex(where: { $0.id == item.id }) { items[index].uploaded = true }
+            uploadError = nil
+            if !recording && !autoRunning { setStatus("Wysłano na Dysk projektu: \(item.id)") }
+            return true
+        } catch {
+            if Task.isCancelled { return false }
+            uploadError = "Nie wysłano \(item.id): \(error.pl). Film jest na telefonie."
+            return false
+        }
     }
 
     private func insert(_ item: Item) {
@@ -258,6 +376,10 @@ final class AppModel: ObservableObject {
     // MARK: Wysyłka (ręczna)
 
     func sendItem(_ id: String, folder: String) {
+        if let item = items.first(where: { $0.id == id }), item.isVideo {
+            Task { _ = await uploadProjectItem(item); scheduleProjectUploads() }
+            return
+        }
         Task { await uploadItem(id, folder: folder) }
     }
 
@@ -286,13 +408,18 @@ final class AppModel: ObservableObject {
 
     /// Ponawia zapisane, niezakończone zlecenia do ich poprzednich folderów, także po restarcie aplikacji.
     func retryUploads() {
-        guard auth.isSignedIn else {
-            setStatus("Zaloguj się do Google, aby ponowić wysyłkę", error: true)
-            return
+        if projectSettings != nil {
+            Task {
+                for item in items.reversed() where projectQueue.contains(item.id) {
+                    if !(await uploadProjectItem(item)) { break }
+                }
+                scheduleProjectUploads()
+            }
         }
-        for item in items where !item.uploaded {
+        guard auth.isSignedIn else { return }
+        for item in items where !item.uploaded && !projectQueue.contains(item.id) {
             guard let folder = library.string(forKey: "pending:\(item.id)") else { continue }
-            sendItem(item.id, folder: folder)
+            Task { await uploadItem(item.id, folder: folder) }
         }
     }
 
