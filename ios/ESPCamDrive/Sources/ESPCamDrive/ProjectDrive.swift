@@ -150,28 +150,59 @@ final class ProjectDrive: NSObject, URLSessionTaskDelegate {
                     willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest,
                     completionHandler: @escaping (URLRequest?) -> Void) {
-        // Apps Script dostarcza odpowiedź JSON przez oddzielny URL tylko do odczytu.
-        if request.httpMethod == "GET", let url = request.url, url.scheme == "https",
-           url.host == "script.googleusercontent.com" {
-            completionHandler(request)
-        } else {
-            completionHandler(nil)
-        }
+        // Przekierowanie odpowiedzi Apps Script obsługujemy jawnie w start().
+        completionHandler(nil)
     }
 
     private func start(_ file: URL, size: Int64, settings: ProjectDriveSettings) async throws -> URL {
         var request = URLRequest(url: settings.endpoint)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.httpBody = try JSONEncoder().encode(
             StartRequest(key: settings.key, name: file.lastPathComponent, size: size))
-        let (data, response) = try await session.data(for: request)
-        let http = try httpResponse(response)
-        guard http.statusCode == 200,
-              let result = try? JSONDecoder().decode(StartResponse.self, from: data) else {
-            throw AppError("Apps Script nie zwrócił sesji wysyłki. Sprawdź adres i wdrożenie.")
+        let (body, response) = try await session.data(for: request)
+        let initial = try httpResponse(response)
+        let responseData: Data
+        if [301, 302, 303, 307, 308].contains(initial.statusCode) {
+            guard let location = initial.value(forHTTPHeaderField: "Location"),
+                  let target = URL(string: location),
+                  target.scheme == "https", target.host == "script.googleusercontent.com",
+                  target.user == nil, target.password == nil, target.port == nil,
+                  target.fragment == nil else {
+                if let location = initial.value(forHTTPHeaderField: "Location"),
+                   URL(string: location)?.host == "accounts.google.com" {
+                    throw AppError("Apps Script przekierował do logowania. Sprawdź, czy wdrożenie jest dostępne bez logowania.")
+                }
+                throw AppError("Nieoczekiwane przekierowanie Apps Script (HTTP \(initial.statusCode)).")
+            }
+            // Adres zwraca jednorazową odpowiedź JSON. Żądanie GET nie zawiera klucza wysyłki.
+            var read = URLRequest(url: target)
+            read.httpMethod = "GET"
+            read.setValue("application/json", forHTTPHeaderField: "Accept")
+            let (data, response) = try await session.data(for: read)
+            let result = try httpResponse(response)
+            guard result.statusCode == 200 else {
+                throw AppError("Odczyt odpowiedzi Apps Script zwrócił HTTP \(result.statusCode).")
+            }
+            responseData = data
+        } else {
+            guard initial.statusCode == 200 else {
+                throw AppError("Apps Script zwrócił HTTP \(initial.statusCode).")
+            }
+            responseData = body
         }
-        if result.error == "unauthorized" { throw AppError("Backend odrzucił klucz wysyłki.") }
+        guard let result = try? JSONDecoder().decode(StartResponse.self, from: responseData) else {
+            throw AppError("Apps Script zwrócił HTTP 200, ale odpowiedź nie zawiera poprawnego JSON sesji wysyłki.")
+        }
+        switch result.error {
+        case "unauthorized": throw AppError("Backend odrzucił klucz wysyłki.")
+        case "invalid_recording": throw AppError("Backend odrzucił nazwę lub rozmiar filmu.")
+        case "project_not_configured": throw AppError("Backend nie ma skonfigurowanego folderu projektu.")
+        case "missing_upload_session", "session_request_failed":
+            throw AppError("Apps Script nie uzyskał sesji wysyłki od Dysku Google.")
+        default: break
+        }
         guard let url = result.uploadUrl, validDriveURL(url) else {
             throw AppError("Backend nie utworzył sesji wysyłki na Dysk Google.")
         }
