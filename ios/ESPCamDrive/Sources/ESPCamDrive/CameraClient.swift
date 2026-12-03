@@ -40,6 +40,29 @@ struct CameraClient {
         else { throw AppError("Kamera nie zwróciła zdjęcia (sprawdź adres IP)") }
         return data
     }
+
+    func livePreview(onFrame: @MainActor (UIImage) -> Void) async throws {
+        guard let url = streamURL else { throw AppError("Nieprawidłowy adres kamery") }
+        var parser = JpegFrames()
+        var lastFrame = ContinuousClock.now
+        var lastPreview = lastFrame - .seconds(1)
+
+        for try await chunk in CameraStream.open(url) {
+            try Task.checkCancellation()
+            let now = ContinuousClock.now
+            if let jpeg = parser.accept(chunk).last {
+                lastFrame = now
+                if now - lastPreview >= .milliseconds(40), let image = UIImage(data: jpeg) {
+                    let preview = image.preparingThumbnail(of: CGSize(width: 800, height: 800)) ?? image
+                    await onFrame(preview)
+                    lastPreview = now
+                }
+            }
+            if now - lastFrame > .seconds(10) {
+                throw CameraDisconnected("Brak poprawnych klatek przez 10 s")
+            }
+        }
+    }
 }
 
 /// Bezpieczna dla wątków flaga "zakończ nagrywanie".

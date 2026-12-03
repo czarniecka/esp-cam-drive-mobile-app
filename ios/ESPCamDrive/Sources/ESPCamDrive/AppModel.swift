@@ -30,6 +30,8 @@ final class AppModel: ObservableObject {
     @Published private(set) var projectSettings = ProjectDriveSettings.saved
     @Published private(set) var projectQueue: Set<String> = []
     @Published var lastImage: UIImage?
+    @Published private(set) var livePreview = false
+    @Published private(set) var previewStatus = ""
 
     // Tryb cykliczny
     @Published var autoRunning = false
@@ -55,6 +57,8 @@ final class AppModel: ObservableObject {
     private var projectRetry: Task<Void, Never>?
     private let library = UserDefaults.standard
     private var autoTask: Task<Void, Never>?
+    private var previewTask: Task<Void, Never>?
+    private var previewHost = ""
     private var stopFlag: StopFlag?
     private var cameraErrors = 0
     private var uploadErrorShown = false
@@ -96,6 +100,7 @@ final class AppModel: ObservableObject {
 
     func setSceneActive(_ active: Bool) {
         sceneActive = active
+        updateLivePreview()
         refreshLocation()
         scheduleProjectUploads()
     }
@@ -144,10 +149,65 @@ final class AppModel: ObservableObject {
 
     // MARK: Zdjęcie / film (ręcznie)
 
+    func setLivePreview(_ enabled: Bool, host: String) {
+        livePreview = enabled
+        setPreviewHost(host)
+    }
+
+    func setPreviewHost(_ host: String) {
+        if previewHost != host {
+            stopPreviewStream()
+            lastImage = nil
+            previewHost = host
+        }
+        updateLivePreview()
+    }
+
+    private func updateLivePreview() {
+        guard livePreview, sceneActive,
+              !previewHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !busy, !autoRunning, !recording else {
+            stopPreviewStream()
+            previewStatus = autoRunning && livePreview ? "Podgląd wznawia się po zakończeniu cyklu zdjęć." : ""
+            if !recording || !livePreview { lastImage = nil }
+            return
+        }
+        guard previewTask == nil else { return }
+        lastImage = nil
+        previewStatus = "Łączę podgląd z kamerą…"
+        let host = previewHost
+        previewTask = Task { [weak self] in
+            do {
+                try await CameraClient(host: host).livePreview { image in
+                    guard let self, !Task.isCancelled else { return }
+                    if self.lastImage == nil { self.previewStatus = "" }
+                    self.lastImage = image
+                }
+                guard !Task.isCancelled else { return }
+                self?.previewStatus = "Podgląd zakończony"
+            } catch {
+                guard !Task.isCancelled else { return }
+                self?.previewStatus = "Podgląd: \(error.pl)"
+            }
+            self?.previewTask = nil
+            self?.livePreview = false
+            self?.lastImage = nil
+        }
+    }
+
+    private func stopPreviewStream() {
+        previewTask?.cancel()
+        previewTask = nil
+    }
+
     func photo(host: String, autoUpload: Bool, folder: String) async {
         guard !busy, !autoRunning else { return }
         busy = true
-        defer { busy = false }
+        updateLivePreview()
+        defer {
+            busy = false
+            updateLivePreview()
+        }
         setStatus("Pobieram zdjęcie…")
         do {
             let location = geotagPhotos ? photoLocation.snapshot() : nil
@@ -155,7 +215,6 @@ final class AppModel: ObservableObject {
             let url = Self.newFileURL(prefix: "IMG", ext: "jpg")
             photoLocationResult = try savePhoto(to: url, data: data, location: location)
             let image = UIImage(data: data)
-            lastImage = image?.preparingThumbnail(of: CGSize(width: 800, height: 800))
             let item = Item(url: url, isVideo: false,
                             thumb: image?.preparingThumbnail(of: CGSize(width: 120, height: 120)))
             insert(item)
@@ -189,6 +248,7 @@ final class AppModel: ObservableObject {
         }
         busy = true
         recording = true
+        updateLivePreview()
         elapsed = 0
         fps = 0
         connection = "Łączenie…"
@@ -255,11 +315,12 @@ final class AppModel: ObservableObject {
         busy = false
         fps = 0
         connection = "Gotowa"
+        updateLivePreview()
         refreshLocation()
     }
 
     private func handlePreview(_ image: UIImage, _ measuredFps: Double, flag: StopFlag) {
-        lastImage = image
+        if livePreview && sceneActive { lastImage = image }
         fps = measuredFps
         if !flag.isSet && connection != "Połączono" {
             connection = "Połączono"
@@ -435,6 +496,7 @@ final class AppModel: ObservableObject {
         autoStart = Date()
         autoEnd = nil
         autoRunning = true
+        updateLivePreview()
         runningText = "Cykl działa: zdjęcie co \(formatInterval(interval))"
 
         refreshLocation()   // lokalizacja w tle utrzymuje aplikację przy życiu po zgaszeniu ekranu
@@ -463,6 +525,7 @@ final class AppModel: ObservableObject {
         autoTask?.cancel()
         autoTask = nil
         autoRunning = false
+        updateLivePreview()
         autoEnd = Date()
         refreshLocation()
         setStatus("Zatrzymano")
@@ -478,7 +541,6 @@ final class AppModel: ObservableObject {
             captured += 1
             insert(Item(url: url, isVideo: false))
             library.set(folder, forKey: "pending:\(url.lastPathComponent)")
-            lastImage = UIImage(data: data)?.preparingThumbnail(of: CGSize(width: 800, height: 800))
             if cameraErrors > 0 {
                 cameraErrors = 0
                 setStatus(runningText)

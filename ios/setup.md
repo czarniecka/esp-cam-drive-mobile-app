@@ -615,6 +615,9 @@ Ta część dotyczy samej aplikacji i kamery, bez względu na to, czy budowałe�
 4. **Ustawienia (ikona koła zębatego) → Znajdź kamery w Wi-Fi**, wybierz kamerę z listy. Jeśli lista jest pusta, wpisz adres IP odczytany przy konfiguracji.
 5. **Opcjonalnie włącz GPS** (przełącznik „Zapisuj GPS telefonu w zdjęciach i filmach”; zezwól na lokalizację, wybierz dokładną).
 6. **Sprawdź:** naciśnij „Zdjęcie”, potem „Nagrywaj” i „Zakończ”. Pliki pojawią się na liście, a także w aplikacji Pliki → ESP Cam Drive → ESPCam.
+7. **Podgląd bez nagrywania:** włącz przełącznik „Podgląd na żywo”. Zamknij wcześniej
+   podgląd tej kamery w przeglądarce. Podczas nagrywania możesz przełączać podgląd
+   bez zatrzymywania filmu. „Zdjęcie” i „Nagrywaj” działają także przy wyłączonym podglądzie.
 
 Jeśli kamery nie widać:
 - Sprawdź w Ustawienia → Prywatność i ochrona → Sieć lokalna, czy ESP Cam Drive ma włączony dostęp.
@@ -623,6 +626,18 @@ Jeśli kamery nie widać:
 - Po zmianie routera lub hasła Wi-Fi powtórz konfigurację z punktu 1.
 
 Nagrywanie i cykl działają po zgaszeniu ekranu dzięki lokalizacji w tle: zezwól aplikacji na lokalizację i nie zamykaj jej z przełącznika aplikacji. Zatrzymujesz je przyciskiem w aplikacji.
+
+### Kamera na hotspocie poza domem
+
+1. Na iPhonie włącz **Hotspot osobisty → Dopuszczaj innych** oraz **Maksymalizuj zgodność**,
+   żeby hotspot działał w paśmie 2,4 GHz.
+2. Przed wyjściem podłącz ESP do komputera. W monitorze szeregowym ustaw nazwę i hasło
+   hotspotu poleceniem `wifi_config` i odczytaj nowe IP przez `status`.
+3. Wpisz nowe IP w aplikacji i sprawdź zdjęcie oraz podgląd. Jeśli iPhone nie widzi kamery
+   przez własny hotspot, podłącz oba urządzenia do hotspotu 2,4 GHz z drugiego telefonu.
+
+Podgląd i zapis filmu działają w sieci lokalnej. Przy małym pakiecie danych ustaw
+**Ręcznie przez Wi-Fi** i wyślij filmy po powrocie do domowej sieci.
 
 ### Dysk projektu dla nagrań
 
@@ -642,7 +657,8 @@ Zrzuty JPEG nadal korzystają z osobnego logowania do Google.
 
 1. W ustawieniach ESP Cam Drive wybierz **Przycisk czynności → Kopiuj adres skrótu nagrywania**.
 2. W aplikacji **Skróty** utwórz nowy skrót i nazwij go np. **Nagrywanie ESP**.
-   Dodaj akcję **Otwórz adresy URL** i wklej skopiowany adres.
+   Dodaj akcję **URL**, wklej skopiowany adres i dodaj akcję **Otwórz adresy URL**.
+   Uruchom skrót ręcznie, żeby sprawdzić, czy otwiera aplikację i zaczyna nagranie.
 3. W iOS otwórz **Ustawienia → Przycisk czynności → Skrót** i wybierz **Nagrywanie ESP**.
 4. Na odblokowanym iPhonie przytrzymaj przycisk, aby otworzyć aplikację i zacząć nagrywanie.
    Przytrzymaj ponownie, żeby zakończyć. Sprawdź również próbę nagrania dłuższego niż minuta.

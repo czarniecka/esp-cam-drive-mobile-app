@@ -50,6 +50,7 @@ struct ContentView: View {
             }
             .onAppear { if hostEmpty { showSettings = true } }
             .onChange(of: scenePhase) { model.setSceneActive($0 == .active) }
+            .onChange(of: host) { model.setPreviewHost($0) }
             .onChange(of: projectAutoUpload) { _ in model.projectModeChanged() }
             .onOpenURL { url in
                 guard !recordingShortcut.isEmpty,
@@ -101,38 +102,42 @@ struct ContentView: View {
 
     private var previewSection: some View {
         Section {
-            ZStack {
-                RoundedRectangle(cornerRadius: 12).fill(Color.secondary.opacity(0.12))
-                if let img = model.lastImage {
-                    Image(uiImage: img)
-                        .resizable().scaledToFit()
-                        .clipShape(RoundedRectangle(cornerRadius: 12))
-                } else {
-                    VStack(spacing: 8) {
-                        Image(systemName: "camera.viewfinder").font(.largeTitle)
-                        Text("Brak podglądu").font(.footnote)
+            Toggle("Podgląd na żywo", isOn: Binding(
+                get: { model.livePreview },
+                set: { model.setLivePreview($0, host: host) }
+            ))
+            .disabled(hostEmpty)
+
+            if model.livePreview {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 12).fill(Color.secondary.opacity(0.12))
+                    if let image = model.lastImage {
+                        Image(uiImage: image)
+                            .resizable().scaledToFit()
+                            .clipShape(RoundedRectangle(cornerRadius: 12))
+                    } else {
+                        Image(systemName: "camera.viewfinder")
+                            .font(.largeTitle)
+                            .foregroundStyle(.secondary)
+                            .accessibilityHidden(true)
                     }
-                    .foregroundStyle(.secondary)
                 }
+                .frame(height: 220)
+                .listRowInsets(EdgeInsets(top: 8, leading: 8, bottom: 8, trailing: 8))
             }
-            .frame(height: 220)
-            .overlay(alignment: .topLeading) {
-                if model.recording {
-                    Label("REC \(formatDuration(Double(model.elapsed)))", systemImage: "circle.fill")
-                        .font(.caption.weight(.bold)).monospacedDigit()
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 8).padding(.vertical, 4)
-                        .background(Color.red, in: Capsule())
-                        .padding(8)
-                }
+
+            if !model.previewStatus.isEmpty {
+                Text(model.previewStatus).font(.footnote).foregroundStyle(.secondary)
             }
-            .listRowInsets(EdgeInsets(top: 8, leading: 8, bottom: 8, trailing: 8))
 
             HStack(alignment: .top, spacing: 8) {
                 Circle().fill(statusColor).frame(width: 10, height: 10).padding(.top, 4)
                 Text(model.status).font(.footnote)
             }
             if model.recording {
+                Label("REC \(formatDuration(Double(model.elapsed)))", systemImage: "circle.fill")
+                    .font(.caption.weight(.bold)).monospacedDigit()
+                    .foregroundStyle(.red)
                 Text("\(model.connection) • \(String(format: "%.1f", model.fps)) FPS").font(.caption)
             }
             if model.geotagPhotos {
@@ -402,7 +407,7 @@ private struct SettingsView: View {
                 } header: {
                     Text("Przycisk czynności")
                 } footer: {
-                    Text("W Skrótach utwórz skrót z akcją Otwórz adresy URL i wklej skopiowany adres. Przypisz skrót do Przycisku czynności w ustawieniach iPhone’a.")
+                    Text("W Skrótach dodaj akcję URL, wklej adres i dodaj akcję Otwórz adresy URL. Uruchom skrót ręcznie, a potem przypisz go w Ustawienia → Przycisk czynności → Skrót. Przytrzymaj przycisk, aby zacząć lub zakończyć film.")
                 }
 
                 Section {
